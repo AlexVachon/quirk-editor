@@ -1,0 +1,1051 @@
+---
+A code editor for Quirk's `ui`: `editor.CodeEditor` is a widget — a line
+buffer with undo, syntax colours (the `syntax` package), a line-number
+gutter, selection, scrolling, and the keys a code editor has.
+
+@example
+use ui
+use editor
+
+app := ui.App("Edit", 900, 600)
+ed := editor.CodeEditor()
+ed.open("main.qk")
+ed.on_save = fn(e) { print("saved") }
+app.root = ed
+app.run()
+---
+use ui
+use window
+use syntax
+use fs
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+
+// ===== positions =====
+
+--- A place in the text: `line` (0 = the first), `col` (characters into it). ---
+struct Pos {
+    line: Int
+    col: Int
+
+    define __init(self, line: Int, col: Int) -> void {
+        self.line = line
+        self.col = col
+    }
+
+    define before(self, other: Pos) -> Bool {
+        return self.line < other.line or (self.line == other.line and self.col < other.col)
+    }
+
+    define same(self, other: Pos) -> Bool {
+        return self.line == other.line and self.col == other.col
+    }
+
+    define copy(self) -> Pos {
+        return Pos(self.line, self.col)
+    }
+
+    define __str(self) -> String {
+        return String(self.line + 1) + ":" + String(self.col + 1)
+    }
+}
+
+define _min_pos(a: Pos, b: Pos) -> Pos {
+    return a.before(b) ? a : b
+}
+
+define _max_pos(a: Pos, b: Pos) -> Pos {
+    return a.before(b) ? b : a
+}
+
+// ===== the text =====
+
+// One change, as undo needs it: "insert" `text` at `at`, or "delete" of
+// `text` that was at `at`; where the cursor was before and after.
+struct _Edit {
+    kind: String
+    at: Pos
+    text: String
+    before: Pos
+    after: Pos
+
+    define __init(self, kind: String, at: Pos, text: String, before: Pos, after: Pos) -> void {
+        self.kind = kind
+        self.at = at
+        self.text = text
+        self.before = before
+        self.after = after
+    }
+}
+
+---
+The text, as a List of lines (without their "\n"), with undo and redo.
+Edits change only the lines they touch. `version` goes up on every
+change (and back down on undo: an editor compares it with the version it
+saved). `dirty_from` is the first line changed since `take_dirty()` —
+what a highlighter must redo.
+---
+struct TextBuffer {
+    lines: List
+    version: Int
+    dirty_from: Int
+    _undo: List          // groups (Lists of _Edit), the last done last
+    _redo: List
+    _open: Bool          // the last group still takes edits (typing)
+    _next_version: Int
+
+    define __init(self, text: String = "") -> void {
+        self.lines = []
+        self.version = 0
+        self._next_version = 1
+        self.set_text(text)
+    }
+
+    --- Replace everything (undo history forgotten). "\r\n" line ends read as "\n". ---
+    define set_text(self, text: String) -> void {
+        self.lines = text.replace("\r\n", "\n").split("\n")
+        if self.lines.length() == 0 { self.lines = [""] }
+        self._undo = []
+        self._redo = []
+        self._open = false
+        self.dirty_from = 0
+        self.version = 0
+        self._next_version = 1
+    }
+
+    define text(self) -> String {
+        return "\n".join(self.lines)
+    }
+
+    define line(self, i: Int) -> String {
+        if i < 0 or i >= self.lines.length() { return "" }
+        s: String = self.lines[i]
+        return s
+    }
+
+    define line_count(self) -> Int {
+        return self.lines.length()
+    }
+
+    --- `p` moved inside the text (a line that exists, a column on it). ---
+    define clamp(self, p: Pos) -> Pos {
+        line := p.line < 0 ? 0 : (p.line >= self.lines.length() ? self.lines.length() - 1 : p.line)
+        len := self.line(line).length()
+        col := p.col < 0 ? 0 : (p.col > len ? len : p.col)
+        return Pos(line, col)
+    }
+
+    --- The text from `a` to `b` (either order). ---
+    define get(self, a: Pos, b: Pos) -> String {
+        s := _min_pos(a, b)
+        e := _max_pos(a, b)
+        if s.line == e.line { return self.line(s.line).substring(s.col, e.col) }
+        parts := [self.line(s.line).substring(s.col, self.line(s.line).length())]
+        i := s.line + 1
+        while i < e.line {
+            parts.append(self.line(i))
+            i = i + 1
+        }
+        parts.append(self.line(e.line).substring(0, e.col))
+        return "\n".join(parts)
+    }
+
+    --- The end of the text. ---
+    define end(self) -> Pos {
+        last := self.lines.length() - 1
+        return Pos(last, self.line(last).length())
+    }
+
+    ---
+    Put `text` at `at`; returns where it ends. `cursor`: where the cursor
+    was (undo puts it back). `group=true` lets typing join the last undo
+    step.
+    ---
+    define insert(self, at: Pos, text: String, cursor: Pos = null, group: Bool = false) -> Pos {
+        p := self.clamp(at)
+        end := self._raw_insert(p, text)
+        self._record(_Edit("insert", p, text, cursor != null ? cursor : p, end), group)
+        return end
+    }
+
+    --- Take out the text from `a` to `b`; returns it. ---
+    define delete(self, a: Pos, b: Pos, cursor: Pos = null, group: Bool = false) -> String {
+        s := self.clamp(_min_pos(a, b))
+        e := self.clamp(_max_pos(a, b))
+        if s.same(e) { return "" }
+        gone := self.get(s, e)
+        self._raw_delete(s, e)
+        self._record(_Edit("delete", s, gone, cursor != null ? cursor : e, s), group)
+        return gone
+    }
+
+    --- End the current undo step: the next edit starts a new one. ---
+    define seal(self) -> void {
+        self._open = false
+    }
+
+    define can_undo(self) -> Bool {
+        return self._undo.length() > 0
+    }
+
+    define can_redo(self) -> Bool {
+        return self._redo.length() > 0
+    }
+
+    --- Take back the last step; returns where the cursor goes (null: nothing to undo). ---
+    define undo(self) -> Pos {
+        if self._undo.length() == 0 { return null }
+        group: List = self._undo.pop()
+        self._open = false
+        i := group.length() - 1
+        cursor: Pos = null
+        while i >= 0 {
+            ed: _Edit = group[i]
+            if ed.kind == "insert" {
+                self._raw_delete(ed.at, self._end_of(ed.at, ed.text))
+            } else {
+                self._raw_insert(ed.at, ed.text)
+            }
+            cursor = ed.before
+            i = i - 1
+        }
+        self._redo.append(group)
+        self.version = self.version - 1
+        return cursor
+    }
+
+    --- Do again what `undo` took back; returns where the cursor goes. ---
+    define redo(self) -> Pos {
+        if self._redo.length() == 0 { return null }
+        group: List = self._redo.pop()
+        cursor: Pos = null
+        for g in group {
+            ed: _Edit = g
+            if ed.kind == "insert" {
+                self._raw_insert(ed.at, ed.text)
+            } else {
+                self._raw_delete(ed.at, self._end_of(ed.at, ed.text))
+            }
+            cursor = ed.after
+        }
+        self._undo.append(group)
+        self._open = false
+        self.version = self.version + 1
+        return cursor
+    }
+
+    --- The first line changed since the last call (-1: none); a highlighter redoes from there. ---
+    define take_dirty(self) -> Int {
+        d := self.dirty_from
+        self.dirty_from = -1
+        return d
+    }
+
+    define _record(self, ed: _Edit, group: Bool) -> void {
+        self._redo = []
+        if group and self._open and self._undo.length() > 0 {
+            last: List = self._undo[self._undo.length() - 1]
+            last.append(ed)
+            return
+        }
+        self._undo.append([ed])
+        self._open = group
+        self.version = self._next_version
+        self._next_version = self._next_version + 1
+    }
+
+    define _touch(self, line: Int) -> void {
+        if self.dirty_from < 0 or line < self.dirty_from { self.dirty_from = line }
+    }
+
+    // Where `text` put at `at` ends.
+    define _end_of(self, at: Pos, text: String) -> Pos {
+        parts := text.split("\n")
+        if parts.length() == 1 { return Pos(at.line, at.col + text.length()) }
+        last: String = parts[parts.length() - 1]
+        return Pos(at.line + parts.length() - 1, last.length())
+    }
+
+    define _raw_insert(self, at: Pos, text: String) -> Pos {
+        self._touch(at.line)
+        line := self.line(at.line)
+        head := line.substring(0, at.col)
+        tail := line.substring(at.col, line.length())
+        parts := text.split("\n")
+        if parts.length() == 1 {
+            self.lines[at.line] = head + text + tail
+            return Pos(at.line, at.col + text.length())
+        }
+        first: String = parts[0]
+        self.lines[at.line] = head + first
+        i := 1
+        while i < parts.length() - 1 {
+            self.lines.insert(at.line + i, parts[i])
+            i = i + 1
+        }
+        last: String = parts[parts.length() - 1]
+        self.lines.insert(at.line + parts.length() - 1, last + tail)
+        return Pos(at.line + parts.length() - 1, last.length())
+    }
+
+    define _raw_delete(self, s: Pos, e: Pos) -> void {
+        self._touch(s.line)
+        head := self.line(s.line).substring(0, s.col)
+        tail := self.line(e.line).substring(e.col, self.line(e.line).length())
+        i := e.line
+        while i > s.line {
+            self.lines.remove_at(i)
+            i = i - 1
+        }
+        self.lines[s.line] = head + tail
+    }
+}
+
+// ===== the widget =====
+
+define _is_word(c: String) -> Bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+}
+
+define _leading_ws(s: String) -> String {
+    i := 0
+    while i < s.length() and (s[i] == " " or s[i] == "\t") { i = i + 1 }
+    return s.substring(0, i)
+}
+
+_closers := {"(": ")", "[": "]", "{": "}"}
+
+---
+A code editor: the text of one file, coloured, with a line-number gutter.
+Keys: arrows (Ctrl: by word; Shift: select), Home / End, Page Up / Down,
+Ctrl+Home / End; Backspace / Delete (Ctrl: a word); Enter keeps the
+indentation (and adds a level after `{`, `(`, `[`); Tab / Shift+Tab indent
+and unindent (the selected lines, or to the next stop); Ctrl+/ comments
+lines in and out; Alt+Up / Down move lines; Ctrl+Shift+K deletes the line;
+Ctrl+A / C / X / V (without a selection, Ctrl+C / X take the whole line);
+Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z; Ctrl+S runs `on_save`. Mouse: click,
+Shift+click, drag, double-click a word, triple-click a line; the wheel
+scrolls (Shift: sideways).
+  `on_change(editor)` after each edit, `on_cursor(editor)` when the cursor
+  moves, `on_save(editor)` on Ctrl+S.
+---
+struct CodeEditor : ui.Widget {
+    buffer: TextBuffer
+    language: syntax.Language
+    highlighter: syntax.Highlighter
+    colors: syntax.Theme
+    font: window.Font
+    path: String
+    cursor: Pos
+    anchor: Pos
+    top: Int
+    scroll_x: Int
+    tab_size: Int
+    on_change: Callable
+    on_cursor: Callable
+    on_save: Callable
+    saved_version: Int
+    _goal_col: Int
+    _dragging: Bool
+    _palette: Map
+    _rows: Int
+
+    define __init(self, text: String = "", language: syntax.Language = null) -> void {
+        super().__init()
+        self.buffer = TextBuffer(text)
+        self.language = language != null ? language : syntax.plain()
+        self.highlighter = syntax.Highlighter(self.language)
+        self.colors = syntax.dark()
+        self.font = null
+        self.path = ""
+        self.cursor = Pos(0, 0)
+        self.anchor = Pos(0, 0)
+        self.top = 0
+        self.scroll_x = 0
+        self.tab_size = 4
+        self.on_change = null
+        self.on_cursor = null
+        self.on_save = null
+        self.saved_version = 0
+        self._goal_col = -1
+        self._dragging = false
+        self._palette = {}
+        self._rows = 20
+        self.focusable = true
+        self.expand = true
+        self.takes_clicks = true
+        self.takes_tab = true                   // Tab indents, it doesn't move the focus
+    }
+
+    // ----- the file -----
+
+    --- Read the file at `path` (its language from its extension). ---
+    define open(self, path: String) -> void {
+        self.path = path
+        self.set_language(syntax.for_file(path))
+        self.set_text(fs.read_text(path))
+    }
+
+    --- Write the text to `path` (default: the file it was opened from). ---
+    define save(self, path: String = "") -> void {
+        p := path != "" ? path : self.path
+        if p == "" { throw ValueError("editor: no file to save to") }
+        fs.write_text(p, self.buffer.text())
+        self.path = p
+        // The next edit starts its own undo step (with a new version): typed
+        // into the step open before the save, it didn't count as a change.
+        self.buffer.seal()
+        self.saved_version = self.buffer.version
+    }
+
+    --- Changed since it was opened or saved. ---
+    define modified(self) -> Bool {
+        return self.buffer.version != self.saved_version
+    }
+
+    define text(self) -> String {
+        return self.buffer.text()
+    }
+
+    define set_text(self, text: String) -> void {
+        self.buffer.set_text(text)
+        self.highlighter.reset()
+        self.cursor = Pos(0, 0)
+        self.anchor = Pos(0, 0)
+        self.top = 0
+        self.scroll_x = 0
+        self.saved_version = 0
+    }
+
+    define set_language(self, lang: syntax.Language) -> void {
+        self.language = lang
+        self.highlighter = syntax.Highlighter(lang)
+    }
+
+    define set_theme(self, colors: syntax.Theme) -> void {
+        self.colors = colors
+        self._palette = {}
+    }
+
+    // ----- selection -----
+
+    define has_selection(self) -> Bool {
+        return not self.cursor.same(self.anchor)
+    }
+
+    define selection_start(self) -> Pos {
+        return _min_pos(self.cursor, self.anchor)
+    }
+
+    define selection_end(self) -> Pos {
+        return _max_pos(self.cursor, self.anchor)
+    }
+
+    define selected_text(self) -> String {
+        if not self.has_selection() { return "" }
+        return self.buffer.get(self.cursor, self.anchor)
+    }
+
+    --- Put the cursor at `p`; `keep`: keep the other end of the selection where it is. ---
+    define move_to(self, p: Pos, keep: Bool = false) -> void {
+        self.cursor = self.buffer.clamp(p)
+        if not keep { self.anchor = self.cursor.copy() }
+        self.buffer.seal()
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    define select(self, a: Pos, b: Pos) -> void {
+        self.anchor = self.buffer.clamp(a)
+        self.cursor = self.buffer.clamp(b)
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    define select_all(self) -> void {
+        self.select(Pos(0, 0), self.buffer.end())
+    }
+
+    // ----- editing -----
+
+    --- Type `s` at the cursor (replacing the selection), as typing does. ---
+    define insert(self, s: String) -> void {
+        before := self.cursor.copy()
+        end := self.cursor
+        if self.has_selection() {
+            // Replacing the selection: one undo step.
+            self.buffer.seal()
+            st := self.selection_start()
+            self.buffer.delete(self.cursor, self.anchor, cursor=before, group=true)
+            end = self.buffer.insert(st, s, cursor=before, group=true)
+            // A letter typed over a selection: the rest of the word joins this step.
+            if s.length() != 1 or s == " " or s == "\n" { self.buffer.seal() }
+        } else {
+            typing := s.length() == 1 and s != "\n"
+            end = self.buffer.insert(self.cursor, s, cursor=before, group=typing)
+            if not typing or s == " " { self.buffer.seal() }     // a word typed: its own undo step
+        }
+        self.cursor = end
+        self.anchor = end.copy()
+        self._changed()
+    }
+
+    --- Remove the selection (if any); true when there was one. ---
+    define delete_selection(self) -> Bool {
+        if not self.has_selection() { return false }
+        st := self.selection_start()
+        self.buffer.delete(self.cursor, self.anchor, cursor=self.cursor.copy())
+        self.cursor = st
+        self.anchor = st.copy()
+        self._changed()
+        return true
+    }
+
+    define undo(self) -> Bool {
+        p := self.buffer.undo()
+        if p == null { return false }
+        self.cursor = self.buffer.clamp(p)
+        self.anchor = self.cursor.copy()
+        self._changed()
+        return true
+    }
+
+    define redo(self) -> Bool {
+        p := self.buffer.redo()
+        if p == null { return false }
+        self.cursor = self.buffer.clamp(p)
+        self.anchor = self.cursor.copy()
+        self._changed()
+        return true
+    }
+
+    define copy(self) -> void {
+        if self.has_selection() {
+            window.set_clipboard(self.selected_text())
+        } else {
+            window.set_clipboard(self.buffer.line(self.cursor.line) + "\n")     // the whole line
+        }
+    }
+
+    define cut(self) -> void {
+        self.copy()
+        if not self.delete_selection() { self._delete_lines(self.cursor.line, self.cursor.line) }
+    }
+
+    define paste(self) -> void {
+        s := window.clipboard().replace("\r\n", "\n")
+        if s == "" { return }
+        self.buffer.seal()
+        if not self.has_selection() and s.endswith("\n") and s.find("\n") == s.length() - 1 {
+            // A whole line (copied without a selection): above this one.
+            at := Pos(self.cursor.line, 0)
+            self.buffer.insert(at, s, cursor=self.cursor.copy())
+            self.cursor = Pos(self.cursor.line + 1, self.cursor.col)
+            self.anchor = self.cursor.copy()
+            self._changed()
+            return
+        }
+        self.insert(s)
+        self.buffer.seal()
+    }
+
+    define _newline(self) -> void {
+        self.buffer.seal()
+        line := self.buffer.line(self.cursor.line)
+        indent := _leading_ws(line)
+        before := line.substring(0, self.cursor.col).trim()
+        after := line.substring(self.cursor.col, line.length())
+        last := before.length() > 0 ? before.substring(before.length() - 1, before.length()) : ""
+        unit := " " * self.tab_size
+        if _closers.has(last) {
+            closer := String(_closers[last])
+            if after.trim().startswith(closer) {
+                // Between the brackets: the cursor on a line of its own, the closer below.
+                self.insert("\n" + indent + unit + "\n" + indent)
+                self.cursor = Pos(self.cursor.line - 1, indent.length() + unit.length())
+                self.anchor = self.cursor.copy()
+                self._scroll_to_cursor()
+                return
+            }
+            self.insert("\n" + indent + unit)
+            return
+        }
+        self.insert("\n" + indent)
+    }
+
+    define _backspace(self, word: Bool) -> void {
+        if self.delete_selection() { return }
+        c := self.cursor
+        if c.col == 0 {
+            if c.line == 0 { return }
+            prev := Pos(c.line - 1, self.buffer.line(c.line - 1).length())
+            self.buffer.delete(prev, c, cursor=c.copy())
+            self.cursor = prev
+        } else {
+            line := self.buffer.line(c.line)
+            n := 1
+            if word {
+                n = c.col - self._word_left(line, c.col)
+            } elif line.substring(0, c.col).trim() == "" and c.col % self.tab_size == 0 {
+                n = self.tab_size                                      // a whole indent level
+            }
+            from_pos := Pos(c.line, c.col - n)
+            self.buffer.delete(from_pos, c, cursor=c.copy(), group=not word)
+            self.cursor = from_pos
+        }
+        self.anchor = self.cursor.copy()
+        self._changed()
+    }
+
+    define _delete_forward(self, word: Bool) -> void {
+        if self.delete_selection() { return }
+        c := self.cursor
+        line := self.buffer.line(c.line)
+        if c.col >= line.length() {
+            if c.line + 1 >= self.buffer.line_count() { return }
+            self.buffer.delete(c, Pos(c.line + 1, 0), cursor=c.copy())
+        } else {
+            to := word ? self._word_right(line, c.col) : c.col + 1
+            self.buffer.delete(c, Pos(c.line, to), cursor=c.copy())
+        }
+        self._changed()
+    }
+
+    // The selected lines (or the cursor's): [first, last].
+    define _selected_lines(self) -> List {
+        s := self.selection_start()
+        e := self.selection_end()
+        last := e.line
+        if e.col == 0 and e.line > s.line { last = last - 1 }     // a selection ending at a line's start
+        return [s.line, last]
+    }
+
+    define _indent(self, back: Bool) -> void {
+        self.buffer.seal()
+        if not back and not (self.has_selection() and self.selection_start().line != self.selection_end().line) {
+            if self.has_selection() { self.delete_selection() }
+            n := self.tab_size - (self.cursor.col % self.tab_size)
+            self.insert(" " * n)
+            self.buffer.seal()
+            return
+        }
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        i := first
+        while i <= last {
+            line := self.buffer.line(i)
+            if back {
+                ws := _leading_ws(line)
+                n := ws.length() < self.tab_size ? ws.length() : self.tab_size
+                if n > 0 { self.buffer.delete(Pos(i, 0), Pos(i, n), cursor=self.cursor.copy(), group=true) }
+                if i == self.cursor.line { self.cursor = Pos(i, self.cursor.col - n < 0 ? 0 : self.cursor.col - n) }
+                if i == self.anchor.line { self.anchor = Pos(i, self.anchor.col - n < 0 ? 0 : self.anchor.col - n) }
+            } elif line != "" {
+                self.buffer.insert(Pos(i, 0), " " * self.tab_size, cursor=self.cursor.copy(), group=true)
+                if i == self.cursor.line { self.cursor = Pos(i, self.cursor.col + self.tab_size) }
+                if i == self.anchor.line { self.anchor = Pos(i, self.anchor.col + self.tab_size) }
+            }
+            i = i + 1
+        }
+        self.buffer.seal()
+        self._changed()
+    }
+
+    --- Comment the selected lines out with the language's line comment, or back in. ---
+    define toggle_comment(self) -> void {
+        mark := self.language.line_comment()
+        if mark == "" { return }
+        self.buffer.seal()
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        // All commented already: take them out; else put them in (at the
+        // block's smallest indentation, as VS Code does).
+        all := true
+        indent := 100000
+        i := first
+        while i <= last {
+            line := self.buffer.line(i)
+            if line.trim() != "" {
+                if not line.trim().startswith(mark) { all = false }
+                ws := _leading_ws(line).length()
+                if ws < indent { indent = ws }
+            }
+            i = i + 1
+        }
+        if indent == 100000 { return }
+        i = first
+        while i <= last {
+            line := self.buffer.line(i)
+            grp := true
+            if line.trim() != "" {
+                if all {
+                    at := line.find(mark)
+                    n := mark.length() + (line.substring(at + mark.length(), at + mark.length() + 1) == " " ? 1 : 0)
+                    self.buffer.delete(Pos(i, at), Pos(i, at + n), cursor=self.cursor.copy(), group=grp)
+                    if i == self.cursor.line and self.cursor.col > at { self.cursor = Pos(i, self.cursor.col - n < at ? at : self.cursor.col - n) }
+                    if i == self.anchor.line and self.anchor.col > at { self.anchor = Pos(i, self.anchor.col - n < at ? at : self.anchor.col - n) }
+                } else {
+                    self.buffer.insert(Pos(i, indent), mark + " ", cursor=self.cursor.copy(), group=grp)
+                    if i == self.cursor.line and self.cursor.col >= indent { self.cursor = Pos(i, self.cursor.col + mark.length() + 1) }
+                    if i == self.anchor.line and self.anchor.col >= indent { self.anchor = Pos(i, self.anchor.col + mark.length() + 1) }
+                }
+            }
+            i = i + 1
+        }
+        self.buffer.seal()
+        self._changed()
+    }
+
+    define _delete_lines(self, first: Int, last: Int) -> void {
+        self.buffer.seal()
+        n := self.buffer.line_count()
+        if last + 1 < n {
+            self.buffer.delete(Pos(first, 0), Pos(last + 1, 0), cursor=self.cursor.copy())
+        } elif first > 0 {
+            self.buffer.delete(Pos(first - 1, self.buffer.line(first - 1).length()), Pos(last, self.buffer.line(last).length()), cursor=self.cursor.copy())
+        } else {
+            self.buffer.delete(Pos(0, 0), self.buffer.end(), cursor=self.cursor.copy())
+        }
+        self.cursor = self.buffer.clamp(Pos(first, self.cursor.col))
+        self.anchor = self.cursor.copy()
+        self.buffer.seal()
+        self._changed()
+    }
+
+    --- Move the selected lines (or the cursor's) up (`by` = -1) or down (1). ---
+    define move_lines(self, by: Int) -> void {
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        if (by < 0 and first == 0) or (by > 0 and last + 1 >= self.buffer.line_count()) { return }
+        self.buffer.seal()
+        block := self.buffer.get(Pos(first, 0), Pos(last, self.buffer.line(last).length()))
+        if by < 0 {
+            // The line above goes below the block.
+            above := self.buffer.line(first - 1)
+            self.buffer.delete(Pos(first - 1, 0), Pos(last, self.buffer.line(last).length()), cursor=self.cursor.copy(), group=true)
+            self.buffer.insert(Pos(first - 1, 0), block + "\n" + above, cursor=self.cursor.copy(), group=true)
+        } else {
+            // The line below goes above it.
+            below := self.buffer.line(last + 1)
+            self.buffer.delete(Pos(first, 0), Pos(last + 1, below.length()), cursor=self.cursor.copy(), group=true)
+            self.buffer.insert(Pos(first, 0), below + "\n" + block, cursor=self.cursor.copy(), group=true)
+        }
+        self.cursor = Pos(self.cursor.line + by, self.cursor.col)
+        self.anchor = Pos(self.anchor.line + by, self.anchor.col)
+        self.buffer.seal()
+        self._changed()
+    }
+
+    define _changed(self) -> void {
+        d := self.buffer.take_dirty()
+        if d >= 0 { self.highlighter.changed(d) }
+        self._goal_col = -1
+        self._scroll_to_cursor()
+        if self.on_change != null { self.on_change(self) }
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // ----- moving -----
+
+    define _word_left(self, line: String, col: Int) -> Int {
+        i := col
+        while i > 0 and not _is_word(line[i - 1]) { i = i - 1 }
+        while i > 0 and _is_word(line[i - 1]) { i = i - 1 }
+        return i
+    }
+
+    define _word_right(self, line: String, col: Int) -> Int {
+        i := col
+        n := line.length()
+        while i < n and not _is_word(line[i]) { i = i + 1 }
+        while i < n and _is_word(line[i]) { i = i + 1 }
+        return i
+    }
+
+    define _left(self, word: Bool) -> Pos {
+        c := self.cursor
+        if c.col > 0 { return Pos(c.line, word ? self._word_left(self.buffer.line(c.line), c.col) : c.col - 1) }
+        if c.line > 0 { return Pos(c.line - 1, self.buffer.line(c.line - 1).length()) }
+        return c
+    }
+
+    define _right(self, word: Bool) -> Pos {
+        c := self.cursor
+        line := self.buffer.line(c.line)
+        if c.col < line.length() { return Pos(c.line, word ? self._word_right(line, c.col) : c.col + 1) }
+        if c.line + 1 < self.buffer.line_count() { return Pos(c.line + 1, 0) }
+        return c
+    }
+
+    // Up / down keep the column they started from (across short lines).
+    define _vertical(self, lines: Int, keep: Bool) -> void {
+        goal := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col)
+        target := self.cursor.line + lines
+        if target < 0 {
+            self.move_to(Pos(0, 0), keep)
+        } elif target >= self.buffer.line_count() {
+            self.move_to(self.buffer.end(), keep)
+        } else {
+            self.move_to(Pos(target, self._col_at_vcol(target, goal)), keep)
+        }
+        self._goal_col = goal
+    }
+
+    define _home(self, keep: Bool) -> void {
+        line := self.buffer.line(self.cursor.line)
+        first := _leading_ws(line).length()
+        self.move_to(Pos(self.cursor.line, self.cursor.col == first ? 0 : first), keep)   // first non-blank, then column 0
+    }
+
+    // ----- geometry -----
+
+    define _char_w(self) -> Int {
+        if self.font != null { return self.font.width("m") }
+        return 8
+    }
+
+    define _line_h(self) -> Int {
+        if self.font != null { return self.font.line_height + 2 }
+        return 18
+    }
+
+    define _gutter_w(self) -> Int {
+        digits := String(self.buffer.line_count()).length()
+        if digits < 3 { digits = 3 }
+        return (digits + 3) * self._char_w()
+    }
+
+    // The column on screen of character `col` of line `line` (tabs: to the next stop).
+    define _vcol(self, line: Int, col: Int) -> Int {
+        s := self.buffer.line(line)
+        if not s.contains("\t") { return col }
+        v := 0
+        i := 0
+        while i < col and i < s.length() {
+            v = s[i] == "\t" ? v + self.tab_size - (v % self.tab_size) : v + 1
+            i = i + 1
+        }
+        return v
+    }
+
+    define _col_at_vcol(self, line: Int, vcol: Int) -> Int {
+        s := self.buffer.line(line)
+        if not s.contains("\t") { return vcol > s.length() ? s.length() : vcol }
+        v := 0
+        i := 0
+        while i < s.length() {
+            w := s[i] == "\t" ? self.tab_size - (v % self.tab_size) : 1
+            if v + w > vcol { return v + w - vcol <= vcol - v ? i + 1 : i }
+            v = v + w
+            i = i + 1
+        }
+        return s.length()
+    }
+
+    define _rows_visible(self) -> Int {
+        n := self.height / self._line_h()
+        return n < 1 ? 1 : n
+    }
+
+    --- The text position under the point (px, py). ---
+    define pos_at(self, px: Int, py: Int) -> Pos {
+        line := self.top + (py - self.y) / self._line_h()
+        if line < 0 { line = 0 }
+        if line >= self.buffer.line_count() { return self.buffer.end() }
+        x := px - self.x - self._gutter_w() - 4 + self.scroll_x
+        vcol := (x + self._char_w() / 2) / self._char_w()
+        return Pos(line, self._col_at_vcol(line, vcol < 0 ? 0 : vcol))
+    }
+
+    define _scroll_to_cursor(self) -> void {
+        rows := self._rows_visible()
+        if self.cursor.line < self.top { self.top = self.cursor.line }
+        if self.cursor.line >= self.top + rows { self.top = self.cursor.line - rows + 1 }
+        if self.top < 0 { self.top = 0 }
+        text_w := self.width - self._gutter_w() - 8
+        x := self._vcol(self.cursor.line, self.cursor.col) * self._char_w()
+        if x < self.scroll_x { self.scroll_x = x }
+        if text_w > 0 and x > self.scroll_x + text_w - self._char_w() { self.scroll_x = x - text_w + self._char_w() * 4 }
+        if self.scroll_x < 0 { self.scroll_x = 0 }
+    }
+
+    define scroll_by(self, lines: Int) -> void {
+        self.top = self.top + lines
+        max_top := self.buffer.line_count() - 1
+        if self.top > max_top { self.top = max_top }
+        if self.top < 0 { self.top = 0 }
+    }
+
+    // ----- ui.Widget -----
+
+    define measure(self, t: ui.Theme) -> void {
+        self.min_w = 200
+        self.min_h = 120
+    }
+
+    define _color(self, kind: String) -> Int {
+        if not self._palette.has(kind) { self._palette[kind] = window.hex(self.colors.color(kind)) }
+        return Int(self._palette[kind])
+    }
+
+    define draw(self, win: window.Window, t: ui.Theme) -> void {
+        lh := self._line_h()
+        cw := self._char_w()
+        gw := self._gutter_w()
+        win.rect(self.x, self.y, self.width, self.height, self._color("background"))
+        win.rect(self.x, self.y, gw, self.height, self._color("gutter"))
+        rows := self._rows_visible() + 1
+        sel_s := self.selection_start()
+        sel_e := self.selection_end()
+        has_sel := self.has_selection()
+        text_x := self.x + gw + 4
+        win.clip(self.x, self.y, self.width, self.height)
+        r := 0
+        while r < rows {
+            i := self.top + r
+            if i >= self.buffer.line_count() { break }
+            y := self.y + r * lh
+            line := self.buffer.line(i)
+            if i == self.cursor.line and not has_sel and self.focused {
+                win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
+            }
+            num := String(i + 1)
+            num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
+            self._text(win, num, self.x + gw - (num.length() + 1) * cw, y + 1, num_color)
+            win.clip(self.x + gw, self.y, self.width - gw, self.height)
+            if has_sel and i >= sel_s.line and i <= sel_e.line {
+                a := i == sel_s.line ? self._vcol(i, sel_s.col) : 0
+                b := i == sel_e.line ? self._vcol(i, sel_e.col) : self._vcol(i, line.length()) + 1
+                if b > a { win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, self._color("selection")) }
+            }
+            for tk in self.highlighter.tokens(self.buffer.lines, i) {
+                tok: syntax.Token = tk
+                piece := line.substring(tok.start, tok.end)
+                if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
+                px := text_x + self._vcol(i, tok.start) * cw - self.scroll_x
+                if px > self.x + self.width { break }
+                self._text(win, piece, px, y + 1, self._color(tok.kind))
+            }
+            if i == self.cursor.line and self.focused {
+                cx := text_x + self._vcol(i, self.cursor.col) * cw - self.scroll_x
+                win.rect(cx, y, 2, lh, self._color("cursor"))
+            }
+            win.clip(self.x, self.y, self.width, self.height)
+            r = r + 1
+        }
+        win.unclip()
+        self._rows = self._rows_visible()
+    }
+
+    define _text(self, win: window.Window, s: String, x: Int, y: Int, color: Int) -> void {
+        if self.font != null {
+            win.text(s, x, y, color, font=self.font)
+        } else {
+            win.text(s, x, y, color)
+        }
+    }
+
+    define handle(self, e: window.Event) -> Bool {
+        if e.kind == "text" {
+            if e.text == "" { return false }
+            self.insert(e.text)
+            return true
+        }
+        if e.kind == "key_down" { return self._key(e) }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
+            p := self.pos_at(e.x, e.y)
+            if e.clicks == 2 {
+                line := self.buffer.line(p.line)
+                self.select(Pos(p.line, self._word_left(line, p.col < line.length() and _is_word(line[p.col]) ? p.col + 1 : p.col)),
+                            Pos(p.line, self._word_right(line, p.col)))
+            } elif e.clicks >= 3 {
+                self.select(Pos(p.line, 0), p.line + 1 < self.buffer.line_count() ? Pos(p.line + 1, 0) : Pos(p.line, self.buffer.line(p.line).length()))
+            } else {
+                self.move_to(p, e.shift)
+                self._dragging = true
+            }
+            return true
+        }
+        if e.kind == "mouse_move" and self._dragging and e.left {
+            self.move_to(self.pos_at(e.x, e.y), true)
+            return true
+        }
+        if e.kind == "mouse_up" {
+            self._dragging = false
+            return false
+        }
+        if e.kind == "wheel" and self.contains(self.x + 1, self.y + 1) {
+            if e.shift or e.dx != 0 {
+                amount := e.dx != 0 ? e.dx : e.dy
+                self.scroll_x = self.scroll_x - amount * self._char_w() * 4
+                if self.scroll_x < 0 { self.scroll_x = 0 }
+            } else {
+                self.scroll_by(-e.dy * 3)
+            }
+            return true
+        }
+        return false
+    }
+
+    define _key(self, e: window.Event) -> Bool {
+        k := e.key
+        ctrl := e.ctrl or e.meta
+        ext := e.shift
+        if ctrl and not e.alt {
+            if k == "z" and not e.shift { self.undo(); return true }
+            if k == "y" or (k == "z" and e.shift) { self.redo(); return true }
+            if k == "a" { self.select_all(); return true }
+            if k == "c" { self.copy(); return true }
+            if k == "x" { self.cut(); return true }
+            if k == "v" { self.paste(); return true }
+            if k == "s" {
+                if self.on_save != null { self.on_save(self) } else { self.save() }
+                return true
+            }
+            if k == "/" or k == "slash" { self.toggle_comment(); return true }
+            if k == "k" and e.shift {
+                r := self._selected_lines()
+                self._delete_lines(Int(r[0]), Int(r[1]))
+                return true
+            }
+            if k == "home" { self.move_to(Pos(0, 0), ext); return true }
+            if k == "end" { self.move_to(self.buffer.end(), ext); return true }
+            if k == "left" { self.move_to(self._left(true), ext); return true }
+            if k == "right" { self.move_to(self._right(true), ext); return true }
+            if k == "backspace" { self._backspace(true); return true }
+            if k == "delete" { self._delete_forward(true); return true }
+            if k == "up" { self.scroll_by(-1); return true }
+            if k == "down" { self.scroll_by(1); return true }
+            return false
+        }
+        if e.alt and (k == "up" or k == "down") {
+            self.move_lines(k == "up" ? -1 : 1)
+            return true
+        }
+        if k == "left" {
+            if self.has_selection() and not ext { self.move_to(self.selection_start()) } else { self.move_to(self._left(false), ext) }
+            return true
+        }
+        if k == "right" {
+            if self.has_selection() and not ext { self.move_to(self.selection_end()) } else { self.move_to(self._right(false), ext) }
+            return true
+        }
+        if k == "up" { self._vertical(-1, ext); return true }
+        if k == "down" { self._vertical(1, ext); return true }
+        if k == "pageup" or k == "page_up" { self._vertical(-self._rows_visible(), ext); return true }
+        if k == "pagedown" or k == "page_down" { self._vertical(self._rows_visible(), ext); return true }
+        if k == "home" { self._home(ext); return true }
+        if k == "end" { self.move_to(Pos(self.cursor.line, self.buffer.line(self.cursor.line).length()), ext); return true }
+        if k == "backspace" { self._backspace(false); return true }
+        if k == "delete" { self._delete_forward(false); return true }
+        if k == "return" or k == "enter" or k == "kp_enter" { self._newline(); return true }
+        if k == "tab" { self._indent(e.shift); return true }
+        if k == "escape" and self.has_selection() { self.move_to(self.cursor); return true }
+        return false
+    }
+}

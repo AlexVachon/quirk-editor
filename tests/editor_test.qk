@@ -1,0 +1,261 @@
+use editor
+use syntax
+use window
+use ui
+use test
+use fs
+
+define P(line: Int, col: Int) -> editor.Pos {
+    return editor.Pos(line, col)
+}
+
+// ───── TextBuffer ─────
+
+define test_buffer_insert_delete_get() -> void {
+    b := editor.TextBuffer("one\ntwo\nthree")
+    test.assert_eq(b.line_count(), 3)
+    e := b.insert(P(1, 1), "X")
+    test.assert_eq(b.line(1), "tXwo")
+    test.assert_eq(String(e), "2:3")
+    e2 := b.insert(P(0, 3), "!\nnew\nline")
+    test.assert_eq(b.text(), "one!\nnew\nline\ntXwo\nthree")
+    test.assert_eq(String(e2), "3:5")
+    test.assert_eq(b.get(P(0, 2), P(2, 2)), "e!\nnew\nli")
+    gone := b.delete(P(2, 2), P(0, 2))                          // either order
+    test.assert_eq(gone, "e!\nnew\nli")
+    test.assert_eq(b.text(), "onne\ntXwo\nthree")
+    test.assert_eq(String(b.clamp(P(9, 9))), "3:6")
+    test.assert_eq(String(b.end()), "3:6")
+    b2 := editor.TextBuffer("a\r\nb")                           // CRLF read as LF
+    test.assert_eq(b2.line_count(), 2)
+    test.assert_eq(b2.line(0), "a")
+}
+
+define test_buffer_undo_redo_and_groups() -> void {
+    b := editor.TextBuffer("x")
+    v0 := b.version
+    b.insert(P(0, 1), "a", group=true)
+    b.insert(P(0, 2), "b", group=true)                          // typing: one step
+    b.seal()
+    b.insert(P(0, 3), "\ny")
+    test.assert_eq(b.text(), "xab\ny")
+    test.assert_true(b.version != v0)
+    c := b.undo()
+    test.assert_eq(b.text(), "xab")
+    test.assert_eq(String(c), "1:4")
+    b.undo()
+    test.assert_eq(b.text(), "x")                               // both typed letters at once
+    test.assert_eq(b.version, v0)                               // back to the start: unmodified
+    test.assert_true(b.undo() == null)
+    b.redo()
+    test.assert_eq(b.text(), "xab")
+    b.redo()
+    test.assert_eq(b.text(), "xab\ny")
+    test.assert_false(b.can_redo())
+    b.undo()
+    b.insert(P(0, 0), "new ")                                   // an edit after undo: no redo left
+    test.assert_false(b.can_redo())
+    b.delete(P(0, 0), P(0, 4))
+    b.undo()
+    test.assert_eq(b.text(), "new xab")
+}
+
+// ───── CodeEditor (headless) ─────
+
+define new_app(ed: editor.CodeEditor) -> ui.App {
+    app := ui.App("editor test", 600, 400, headless=true)
+    app.root = ed
+    app.layout()
+    app.focus_on(ed)
+    return app
+}
+
+define key(app: ui.App, k: String, shift: Bool = false, ctrl: Bool = false, alt: Bool = false) -> void {
+    e := window.Event("key_down")
+    e.key = k
+    e.shift = shift
+    e.ctrl = ctrl
+    e.alt = alt
+    app.dispatch(e)
+}
+
+define typed(app: ui.App, s: String) -> void {
+    for c in s.split("") {
+        ch: String = c
+        if ch == "" { continue }
+        e := window.Event("text")
+        e.text = ch
+        app.dispatch(e)
+    }
+}
+
+define test_typing_enter_indent() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("", syntax.quirk())
+    app := new_app(ed)
+    typed(app, "define f() {")
+    key(app, "return")
+    test.assert_eq(ed.text(), "define f() {\n    ")              // one level in
+    typed(app, "x := 1")
+    key(app, "return")
+    test.assert_eq(ed.buffer.line(2), "    ")                   // the same indentation
+    key(app, "backspace")
+    test.assert_eq(ed.buffer.line(2), "")                       // a whole level back
+    typed(app, "}")
+    test.assert_eq(ed.text(), "define f() {\n    x := 1\n}")
+    // Enter between brackets: the closer goes on its own line.
+    ed.set_text("call()")
+    ed.move_to(P(0, 5))
+    key(app, "return")
+    test.assert_eq(ed.text(), "call(\n    \n)")
+    test.assert_eq(String(ed.cursor), "2:5")
+    app.close()
+}
+
+define test_undo_typing_and_selection_replace() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("hello world")
+    app := new_app(ed)
+    ed.move_to(P(0, 11))
+    typed(app, "!!")
+    ed.select(P(0, 0), P(0, 5))
+    typed(app, "bye")
+    test.assert_eq(ed.text(), "bye world!!")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "hello world!!")                  // the replacement: one step
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "hello world")
+    key(app, "z", shift=true, ctrl=true)
+    test.assert_eq(ed.text(), "hello world!!")
+    test.assert_true(ed.modified())
+    app.close()
+}
+
+define test_indent_unindent_comment() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\nb\n\nc", syntax.quirk())
+    app := new_app(ed)
+    ed.select(P(0, 0), P(3, 1))
+    key(app, "tab")
+    test.assert_eq(ed.text(), "    a\n    b\n\n    c")           // empty lines stay empty
+    key(app, "tab", shift=true)
+    test.assert_eq(ed.text(), "a\nb\n\nc")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "    a\n    b\n\n    c")           // unindent undone in one step
+    ed.select(P(0, 0), P(3, 5))
+    key(app, "/", ctrl=true)
+    test.assert_eq(ed.text(), "    // a\n    // b\n\n    // c")
+    key(app, "/", ctrl=true)
+    test.assert_eq(ed.text(), "    a\n    b\n\n    c")
+    ed.move_to(P(0, 2))
+    key(app, "tab")
+    test.assert_eq(ed.buffer.line(0), "      a")                 // to the next stop
+    app.close()
+}
+
+define test_move_delete_lines_and_clipboard() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("1\n2\n3\n4")
+    app := new_app(ed)
+    ed.move_to(P(1, 0))
+    key(app, "down", alt=true)
+    test.assert_eq(ed.text(), "1\n3\n2\n4")
+    test.assert_eq(ed.cursor.line, 2)
+    key(app, "up", alt=true)
+    key(app, "up", alt=true)
+    test.assert_eq(ed.text(), "2\n1\n3\n4")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "1\n2\n3\n4")                     // one move, one undo
+    ed.move_to(P(2, 0))
+    key(app, "k", shift=true, ctrl=true)
+    test.assert_eq(ed.text(), "1\n2\n4")
+    ed.move_to(P(0, 0))
+    key(app, "c", ctrl=true)                                   // no selection: the whole line
+    test.assert_eq(window.clipboard(), "1\n")
+    ed.move_to(P(2, 1))
+    key(app, "v", ctrl=true)                                   // a line: pasted above
+    test.assert_eq(ed.text(), "1\n2\n1\n4")
+    app.close()
+}
+
+define test_moving_and_mouse() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("    let value = other_name\nshort")
+    app := new_app(ed)
+    ed.move_to(P(0, 26))
+    key(app, "left", ctrl=true)
+    test.assert_eq(ed.cursor.col, 16)                          // a word back
+    key(app, "home")
+    test.assert_eq(ed.cursor.col, 4)                           // the first non-blank
+    key(app, "home")
+    test.assert_eq(ed.cursor.col, 0)
+    ed.move_to(P(0, 20))
+    key(app, "down")
+    test.assert_eq(String(ed.cursor), "2:6")                    // clamped to the short line
+    key(app, "up")
+    test.assert_eq(String(ed.cursor), "1:21")                   // and back to the column it had
+    key(app, "right", shift=true)
+    key(app, "right", shift=true)
+    test.assert_eq(ed.selected_text(), "r_")
+    // A click lands on the character under it; a double-click selects the word.
+    p := ed.pos_at(ed.x + ed._gutter_w() + 4 + 8 * 9 + 2, ed.y + 5)
+    test.assert_eq(String(p), "1:10")
+    d := window.Event("mouse_down")
+    d.x = ed.x + ed._gutter_w() + 4 + 8 * 9 + 2
+    d.y = ed.y + 5
+    d.button = 1
+    d.clicks = 2
+    app.dispatch(d)
+    test.assert_eq(ed.selected_text(), "value")
+    app.close()
+}
+
+define test_highlighting_follows_edits_and_draws() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x := 1", syntax.quirk())
+    app := new_app(ed)
+    first: syntax.Token = ed.highlighter.tokens(ed.buffer.lines, 0)[0]
+    test.assert_eq(first.kind, "plain")
+    ed.move_to(P(0, 0))
+    typed(app, "\"")                                           // now it's all a string
+    first2: syntax.Token = ed.highlighter.tokens(ed.buffer.lines, 0)[0]
+    test.assert_eq(first2.kind, "string")
+    ed.draw(app.win, app.theme)
+    want := window.channels(window.hex(syntax.dark().color("background")))
+    got := window.channels(app.win.pixel(ed.x + ed.width - 3, ed.y + ed.height - 3))
+    test.assert_eq(String(got[0]) + "," + String(got[1]) + "," + String(got[2]), String(want[0]) + "," + String(want[1]) + "," + String(want[2]))
+    app.close()
+}
+
+define test_open_save_modified() -> void {
+    if not window.available() { return }
+    dir := fs.temp_dir(prefix="quirk-editor-")
+    path := fs.join(dir, "a.qk")
+    fs.write_text(path, "define main() -> void {\n}\n")
+    ed := editor.CodeEditor()
+    ed.open(path)
+    test.assert_eq(ed.language.name, "Quirk")
+    test.assert_false(ed.modified())
+    app := new_app(ed)
+    ed.move_to(P(0, 0))
+    typed(app, "// hi\n")
+    test.assert_true(ed.modified())
+    saved := []
+    ed.on_save = fn(e) {
+        x: editor.CodeEditor = e
+        x.save()
+        saved.append(1)
+    }
+    key(app, "s", ctrl=true)
+    test.assert_eq(saved.length(), 1)
+    test.assert_false(ed.modified())
+    test.assert_eq(fs.read_text(path), "// hi\ndefine main() -> void {\n}\n")
+    typed(app, "x")
+    test.assert_true(ed.modified())                             // typed right after saving: modified
+    key(app, "z", ctrl=true)
+    test.assert_false(ed.modified())                            // that undone: as saved
+    key(app, "z", ctrl=true)
+    test.assert_true(ed.modified())                             // undone past the save
+    app.close()
+    fs.remove_tree(dir)
+}

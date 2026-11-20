@@ -1,0 +1,4 @@
+packages/
+.venv/
+quirk.lock
+site-packages/

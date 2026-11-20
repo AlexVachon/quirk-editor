@@ -1,0 +1,9 @@
+name          = "editor"
+version       = "0.1.0"
+description   = "A code editor widget for Quirk's ui: a line buffer with undo, syntax colours, a line-number gutter, selection, the editing keys an editor has."
+license       = "MIT"
+repository    = "github.com/AlexVachon/quirk-editor"
+quirk-version = ">=7.60.0"
+
+[deps]
+syntax = "/home/alex/programs/quirk-editor/../quirk-syntax"
