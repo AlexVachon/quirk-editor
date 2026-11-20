@@ -6,4 +6,4 @@ repository    = "github.com/AlexVachon/quirk-editor"
 quirk-version = ">=7.60.0"
 
 [deps]
-syntax = "/home/alex/programs/quirk-editor/../quirk-syntax"
+syntax = "../quirk-syntax"
