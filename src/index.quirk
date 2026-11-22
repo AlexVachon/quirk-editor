@@ -364,6 +364,29 @@ define _expand(repl: String, whole: String, groups: List) -> String {
     return out
 }
 
+// ===== marks (diagnostics) =====
+
+---
+A problem to show in the text: a wavy line under `line` from `col` to
+`end_col` (-1: the word at `col`), red for "error", yellow for "warning",
+blue for "info"; `message` shows when the mouse is over it.
+---
+struct Mark {
+    line: Int
+    col: Int
+    end_col: Int
+    level: String
+    message: String
+
+    define __init(self, line: Int, col: Int, message: String, level: String = "error", end_col: Int = -1) -> void {
+        self.line = line
+        self.col = col
+        self.end_col = end_col
+        self.level = level
+        self.message = message
+    }
+}
+
 // ===== the widget =====
 
 define _is_word(c: String) -> Bool {
@@ -419,6 +442,8 @@ struct CodeEditor : ui.Widget {
     search_error: String     // why the regex doesn't compile ("" if it does)
     matches: List            // the Founds of the search, in order
     find_bar: FindBar        // Ctrl+F / Ctrl+H (null until first opened)
+    marks: List              // the Marks shown (diagnostics), by line
+    _line_count: Int         // lines before the last edit (marks below it move with it)
     _theme: ui.Theme
 
     define __init(self, text: String = "", language: syntax.Language = null) -> void {
@@ -449,6 +474,8 @@ struct CodeEditor : ui.Widget {
         self.search_error = ""
         self.matches = []
         self.find_bar = null
+        self.marks = []
+        self._line_count = self.buffer.line_count()
         self._theme = null
         self.focusable = true
         self.expand = true
@@ -822,10 +849,130 @@ struct CodeEditor : ui.Widget {
         d := self.buffer.take_dirty()
         if d >= 0 { self.highlighter.changed(d) }
         if self.search_text != "" { self._find_all() }
+        self._shift_marks(d)
         self._goal_col = -1
         self._scroll_to_cursor()
         if self.on_change != null { self.on_change(self) }
         if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // ----- marks -----
+
+    --- Show these `Mark`s (replacing those shown): the compiler's errors, a linter's warnings. ---
+    define set_marks(self, marks: List) -> void {
+        sorted := []
+        for m in marks { sorted.append(m) }
+        sorted.sort(fn(a, b) {
+            x: Mark = a
+            y: Mark = b
+            if x.line != y.line { return x.line - y.line }
+            return x.col - y.col
+        })
+        self.marks = sorted
+        self._line_count = self.buffer.line_count()
+    }
+
+    --- The message of the mark under the mouse (the ui shows it as a tooltip). ---
+    define tooltip_at(self, px: Int, py: Int) -> String {
+        if self.marks.length() == 0 or (self._finding() and self.find_bar.contains(px, py)) { return self.tooltip }
+        if px < self.x + self._gutter_w() { return self.tooltip }
+        m := self.mark_at(self.pos_at(px, py))
+        return m != null ? m.message : self.tooltip
+    }
+
+    --- The mark under text position `p` (null: none). ---
+    define mark_at(self, p: Pos) -> Mark {
+        for x in self.marks {
+            m: Mark = x
+            if m.line != p.line { continue }
+            span := self._mark_span(m)
+            if p.col >= Int(span[0]) and p.col <= Int(span[1]) { return m }
+        }
+        return null
+    }
+
+    ---
+    Put the cursor on the next mark after it (`backward`: the one before),
+    going round; the mark, or null when there are none.
+    ---
+    define next_mark(self, backward: Bool = false) -> Mark {
+        n := self.marks.length()
+        if n == 0 { return null }
+        c := self.cursor
+        pick: Mark = null
+        if backward {
+            i := n - 1
+            while i >= 0 {
+                m: Mark = self.marks[i]
+                if m.line < c.line or (m.line == c.line and Int(self._mark_span(m)[0]) < c.col) {
+                    pick = m
+                    break
+                }
+                i = i - 1
+            }
+            if pick == null { pick = self.marks[n - 1] }
+        } else {
+            for x in self.marks {
+                m: Mark = x
+                if m.line > c.line or (m.line == c.line and Int(self._mark_span(m)[0]) > c.col) {
+                    pick = m
+                    break
+                }
+            }
+            if pick == null { pick = self.marks[0] }
+        }
+        self.move_to(Pos(pick.line, Int(self._mark_span(pick)[0])))
+        return pick
+    }
+
+    // [from, to] columns a mark underlines: the word at its column (at least one character).
+    define _mark_span(self, m: Mark) -> List {
+        if m.line >= self.buffer.line_count() { return [0, 0] }
+        line := self.buffer.line(m.line)
+        n := line.length()
+        a := m.col < n ? m.col : (n > 0 ? n - 1 : 0)
+        if m.end_col > a { return [a, m.end_col < n ? m.end_col : (n > a ? n : a + 1)] }
+        b := a
+        while b < n and _is_word(line[b]) { b = b + 1 }
+        if b == a { b = a + 1 }
+        return [a, b]
+    }
+
+    // After an edit from line `d` that added or took out lines: the marks
+    // below move with their text; those on line `d` go (the next check
+    // puts them back where they belong).
+    define _shift_marks(self, d: Int) -> void {
+        n := self.buffer.line_count()
+        delta := n - self._line_count
+        self._line_count = n
+        if delta == 0 or d < 0 or self.marks.length() == 0 { return }
+        kept := []
+        for x in self.marks {
+            m: Mark = x
+            if m.line == d { continue }
+            if m.line > d {
+                m.line = m.line + delta
+                if m.line < d { continue }           // its line was taken out (the last one joins line d)
+            }
+            kept.append(m)
+        }
+        self.marks = kept
+    }
+
+    define _mark_color(self, level: String) -> Int {
+        if level == "warning" { return self._find_color("warning", "#cca700") }
+        if level == "info" or level == "note" { return self._find_color("info", "#3794ff") }
+        return self._find_color("error", "#f14c4c")
+    }
+
+    // A wavy line from x to x + w at y (the bottom of a row).
+    define _squiggle(self, win: window.Window, x: Int, y: Int, w: Int, color: Int) -> void {
+        i := 0
+        while i < w {
+            up := (i / 2) % 2 == 0
+            win.rect(x + i, up ? y - 1 : y, 2, 1, color)
+            i = i + 2
+        }
     }
 
     // ----- search -----
@@ -1197,6 +1344,7 @@ struct CodeEditor : ui.Widget {
         text_x := self.x + gw + 4
         self._theme = t
         mi := self.matches.length() > 0 ? self._first_match_from(Pos(self.top, 0)) : 0
+        ki := 0
         find_bg := self._find_color("find_match", "#623315")
         find_cur := self._find_color("find_current", "#9e6a03")
         win.clip(self.x, self.y, self.width, self.height)
@@ -1240,6 +1388,19 @@ struct CodeEditor : ui.Widget {
                 px := text_x + self._vcol(i, tok.start) * cw - self.scroll_x
                 if px > self.x + self.width { break }
                 self._text(win, piece, px, y + 1, self._color(tok.kind))
+            }
+            while ki < self.marks.length() {
+                mk: Mark = self.marks[ki]
+                if mk.line < i {
+                    ki = ki + 1
+                    continue
+                }
+                if mk.line > i { break }
+                span := self._mark_span(mk)
+                a := self._vcol(i, Int(span[0]))
+                b := self._vcol(i, Int(span[1]))
+                self._squiggle(win, text_x + a * cw - self.scroll_x, y + lh - 2, _max(cw, (b - a) * cw), self._mark_color(mk.level))
+                ki = ki + 1
             }
             if i == self.cursor.line and self.focused and not (self._finding() and self.find_bar.active) {
                 cx := text_x + self._vcol(i, self.cursor.col) * cw - self.scroll_x

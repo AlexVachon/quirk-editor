@@ -405,3 +405,68 @@ define test_find_bar_keys() -> void {
     test.assert_eq(ed.matches.length(), 0)
     app.close()
 }
+
+// ───── marks (diagnostics) ─────
+
+define test_marks() -> void {
+    ed := editor.CodeEditor("a := 1\nb := nope + 2\nc := 3\n")
+    ed.set_marks([editor.Mark(2, 0, "third"), editor.Mark(1, 5, "undefined 'nope'"), editor.Mark(1, 99, "past the end", level="warning")])
+    first: editor.Mark = ed.marks[0]
+    test.assert_eq(first.message, "undefined 'nope'")                  // sorted by place
+    test.assert_eq(ed._mark_span(first), [5, 9])                       // the word
+    last_on_line: editor.Mark = ed.marks[1]
+    test.assert_eq(ed._mark_span(last_on_line), [12, 13])              // the last character
+    test.assert_eq(ed.mark_at(P(1, 7)).message, "undefined 'nope'")
+    test.assert_true(ed.mark_at(P(0, 1)) == null)
+    // F8-style: to the next, round to the first; and back.
+    ed.move_to(P(0, 0))
+    test.assert_eq(ed.next_mark().message, "undefined 'nope'")
+    test.assert_eq(String(ed.cursor), "2:6")
+    ed.next_mark()
+    ed.next_mark()
+    test.assert_eq(ed.next_mark().message, "undefined 'nope'")
+    test.assert_eq(ed.next_mark(backward=true).message, "third")
+    // A line added above: the marks below move down; a line taken out takes its marks.
+    ed.move_to(P(0, 0))
+    ed.insert("z := 0\n")
+    m: editor.Mark = ed.marks[0]
+    test.assert_eq(m.line, 2)
+    ed.select(P(2, 0), P(3, 0))
+    ed.delete_selection()                                              // the line with "nope" and "past"
+    test.assert_eq(ed.marks.length(), 1)
+    m2: editor.Mark = ed.marks[0]
+    test.assert_eq(m2.line, 2)
+    test.assert_eq(m2.message, "third")
+}
+
+define test_marks_draw_and_tooltip() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x := nope\n")
+    app := new_app(ed)
+    ed.set_marks([editor.Mark(0, 5, "undefined variable 'nope'")])
+    app.draw()
+    // A red wavy line under "nope".
+    cw := ed._char_w()
+    lh := ed._line_h()
+    x0 := ed.x + ed._gutter_w() + 4 + 5 * cw
+    red := 0
+    i := 0
+    while i < 4 * cw {
+        for dy in [lh - 3, lh - 2] {
+            c := window.channels(app.win.pixel(x0 + i, ed.y + dy))
+            if Int(c[0]) > 200 and Int(c[1]) < 120 { red = red + 1 }
+        }
+        i = i + 1
+    }
+    test.assert_true(red > cw)
+    // The mouse over it: its message is the tooltip (the App shows it after its delay).
+    test.assert_eq(ed.tooltip_at(x0 + cw, ed.y + lh / 2), "undefined variable 'nope'")
+    test.assert_eq(ed.tooltip_at(ed.x + ed._gutter_w() + 4, ed.y + lh / 2), "")
+    app.tooltip_delay = 0
+    e := window.Event("mouse_move")
+    e.x = x0 + cw
+    e.y = ed.y + lh / 2
+    app.dispatch(e)
+    test.assert_eq(app._tip_text, "undefined variable 'nope'")
+    app.close()
+}

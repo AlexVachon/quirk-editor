@@ -41,10 +41,15 @@ app.run()
   `matches` (`Found`: `start`, `end`, `groups`), `find_next(backward)`,
   `find_from(pos)`, `replace_next(text)`, `replace_all(text)`, `clear_search()`,
   `open_find(replace)`.
+- **Marks** (diagnostics): `set_marks([editor.Mark(line, col, message,
+  level="error", end_col=-1)])` draws a wavy line under the word at `col`
+  (red errors, yellow warnings, blue info), the message as the tooltip;
+  `next_mark(backward)` goes to the next one (F8), `mark_at(pos)`. Lines
+  added or taken out above a mark move it.
 - `font`: a monospaced `window.Font` (default: the built-in 8x16 one);
   `set_theme(syntax.light())`; `tab_size` (4).
 
-Needs Quirk 7.63.0 (regex positions in characters) and `ui` 1.11.0 (`takes_tab`).
+Needs Quirk 7.64.0 (regex positions in characters; `ui` 1.14.0 `tooltip_at`).
 
 ## License
 
