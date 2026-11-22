@@ -18,6 +18,7 @@ use ui
 use window
 use syntax
 use fs
+use regex
 
 from typing.primitives.string use { String }
 from typing.collections.list use { List }
@@ -303,6 +304,66 @@ struct TextBuffer {
     }
 }
 
+// ===== search =====
+
+--- A match of a search: from `start` to `end` (on one line); a regex's `groups`. ---
+struct Found {
+    start: Pos
+    end: Pos
+    groups: List
+
+    define __init(self, start: Pos, end: Pos, groups: List = null) -> void {
+        self.start = start
+        self.end = end
+        self.groups = groups != null ? groups : []
+    }
+}
+
+define _max(a: Int, b: Int) -> Int {
+    return a > b ? a : b
+}
+
+// The most matches a search keeps (a one-letter search in a big file).
+_MAX_MATCHES := 20000
+
+// A whole word: no word character just before `a` or at `b`.
+define _word_at(line: String, a: Int, b: Int) -> Bool {
+    if a > 0 and _is_word(line[a - 1]) { return false }
+    if b < line.length() and _is_word(line[b]) { return false }
+    return true
+}
+
+// `repl` for a regex match: \0 the whole match, \1 .. \9 its groups, \\ a
+// backslash, \n a new line, \t a tab.
+define _expand(repl: String, whole: String, groups: List) -> String {
+    if not repl.contains("\\") { return repl }
+    out := ""
+    i := 0
+    n := repl.length()
+    while i < n {
+        c := repl[i]
+        if c == "\\" and i + 1 < n {
+            d := repl[i + 1]
+            if d >= "0" and d <= "9" {
+                k := d.code(0) - 48
+                if k == 0 {
+                    out = out + whole
+                } elif k <= groups.length() {
+                    out = out + String(groups[k - 1])
+                }
+                i = i + 2
+                continue
+            }
+            if d == "n" { out = out + "\n" } elif d == "t" { out = out + "\t" } else { out = out + d }
+            i = i + 2
+            continue
+        }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
 // ===== the widget =====
 
 define _is_word(c: String) -> Bool {
@@ -351,6 +412,14 @@ struct CodeEditor : ui.Widget {
     _dragging: Bool
     _palette: Map
     _rows: Int
+    search_text: String      // what's searched for ("": no search)
+    search_case: Bool        // match case
+    search_word: Bool        // whole words only
+    search_regex: Bool       // a regular expression (POSIX extended)
+    search_error: String     // why the regex doesn't compile ("" if it does)
+    matches: List            // the Founds of the search, in order
+    find_bar: FindBar        // Ctrl+F / Ctrl+H (null until first opened)
+    _theme: ui.Theme
 
     define __init(self, text: String = "", language: syntax.Language = null) -> void {
         super().__init()
@@ -373,6 +442,14 @@ struct CodeEditor : ui.Widget {
         self._dragging = false
         self._palette = {}
         self._rows = 20
+        self.search_text = ""
+        self.search_case = false
+        self.search_word = false
+        self.search_regex = false
+        self.search_error = ""
+        self.matches = []
+        self.find_bar = null
+        self._theme = null
         self.focusable = true
         self.expand = true
         self.takes_clicks = true
@@ -744,10 +821,224 @@ struct CodeEditor : ui.Widget {
     define _changed(self) -> void {
         d := self.buffer.take_dirty()
         if d >= 0 { self.highlighter.changed(d) }
+        if self.search_text != "" { self._find_all() }
         self._goal_col = -1
         self._scroll_to_cursor()
         if self.on_change != null { self.on_change(self) }
         if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // ----- search -----
+
+    ---
+    Search the text for `text` (case ignored unless `case_sensitive`; only
+    whole words with `whole_word`; a POSIX regular expression with
+    `use_regex`). The matches are in `matches` (kept up to date as the text
+    changes) and drawn highlighted; returns how many. A regex that doesn't
+    compile gives none and says why in `search_error`.
+    ---
+    define search(self, text: String, case_sensitive: Bool = false, whole_word: Bool = false, use_regex: Bool = false) -> Int {
+        self.search_text = text
+        self.search_case = case_sensitive
+        self.search_word = whole_word
+        self.search_regex = use_regex
+        self._find_all()
+        return self.matches.length()
+    }
+
+    --- Stop searching (no highlights). ---
+    define clear_search(self) -> void {
+        self.search_text = ""
+        self.search_error = ""
+        self.matches = []
+    }
+
+    define _find_all(self) -> void {
+        found := []
+        self.search_error = ""
+        q := self.search_text
+        if q == "" {
+            self.matches = found
+            return
+        }
+        rx: regex.Regex = null
+        needle := self.search_case ? q : q.lower()
+        if self.search_regex {
+            try {
+                rx = regex.compile(q, self.search_case ? "" : "i")
+            } catch (e: Exception) {
+                self.search_error = e.message
+                self.matches = found
+                return
+            }
+        }
+        i := 0
+        n := self.buffer.line_count()
+        while i < n and found.length() < _MAX_MATCHES {
+            line := self.buffer.line(i)
+            if rx != null {
+                for x in rx.find_all(line) {
+                    m: regex.Match = x
+                    if m.end == m.start { continue }            // (an empty match: nothing to show)
+                    if self.search_word and not _word_at(line, m.start, m.end) { continue }
+                    found.append(Found(Pos(i, m.start), Pos(i, m.end), m.groups))
+                }
+            } else {
+                hay := self.search_case ? line : line.lower()
+                at := hay.find(needle, 0)
+                while at >= 0 {
+                    if self.search_word and not _word_at(line, at, at + needle.length()) {
+                        at = hay.find(needle, at + 1)
+                        continue
+                    }
+                    found.append(Found(Pos(i, at), Pos(i, at + needle.length())))
+                    at = hay.find(needle, at + needle.length())
+                }
+            }
+            i = i + 1
+        }
+        self.matches = found
+    }
+
+    --- The index of the match that is selected, -1 if none is. ---
+    define match_index(self) -> Int {
+        if not self.has_selection() { return -1 }
+        s := self.selection_start()
+        e := self.selection_end()
+        i := self._first_match_from(s)
+        if i < self.matches.length() {
+            f: Found = self.matches[i]
+            if f.start.same(s) and f.end.same(e) { return i }
+        }
+        return -1
+    }
+
+    // The first match starting at or after `p` (matches.length() if none).
+    define _first_match_from(self, p: Pos) -> Int {
+        lo := 0
+        hi := self.matches.length()
+        while lo < hi {
+            mid := (lo + hi) / 2
+            f: Found = self.matches[mid]
+            if f.start.before(p) { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    ---
+    Select the next match after the cursor (`backward`: the one before),
+    going round at the end; false when there are none.
+    ---
+    define find_next(self, backward: Bool = false) -> Bool {
+        n := self.matches.length()
+        if n == 0 { return false }
+        i := 0
+        if backward {
+            i = self._first_match_from(self.selection_start()) - 1
+            if i < 0 { i = n - 1 }
+        } else {
+            after := self.has_selection() ? self.selection_end() : self.cursor
+            i = self._first_match_from(after)
+            if i >= n { i = 0 }
+        }
+        self._select_match(i)
+        return true
+    }
+
+    --- Select the first match at or after `p` (going round); false when there are none. ---
+    define find_from(self, p: Pos) -> Bool {
+        n := self.matches.length()
+        if n == 0 { return false }
+        i := self._first_match_from(p)
+        self._select_match(i >= n ? 0 : i)
+        return true
+    }
+
+    define _select_match(self, i: Int) -> void {
+        f: Found = self.matches[i]
+        self.buffer.seal()
+        self.select(f.start, f.end)
+    }
+
+    // What match `f` is replaced with.
+    define _replacement(self, f: Found, repl: String) -> String {
+        if not self.search_regex { return repl }
+        return _expand(repl, self.buffer.get(f.start, f.end), f.groups)
+    }
+
+    ---
+    Replace the selected match with `repl` (a regex search: `\\1`... are its
+    groups) and select the next one; with no match selected, just select
+    the next. True if something was replaced.
+    ---
+    define replace_next(self, repl: String) -> Bool {
+        i := self.match_index()
+        if i < 0 {
+            self.find_next()
+            return false
+        }
+        f: Found = self.matches[i]
+        text := self._replacement(f, repl)
+        before := self.cursor.copy()
+        self.buffer.seal()
+        self.buffer.delete(f.start, f.end, cursor=before, group=true)
+        end := self.buffer.insert(f.start, text, cursor=before, group=true)
+        self.buffer.seal()
+        self.cursor = end
+        self.anchor = end.copy()
+        self._changed()
+        if self.matches.length() > 0 { self.find_from(end) }
+        return true
+    }
+
+    --- Replace every match with `repl` — one undo step; returns how many. ---
+    define replace_all(self, repl: String) -> Int {
+        n := self.matches.length()
+        if n == 0 { return 0 }
+        texts := []
+        for x in self.matches {
+            f: Found = x
+            texts.append(self._replacement(f, repl))
+        }
+        before := self.cursor.copy()
+        self.buffer.seal()
+        i := n - 1
+        while i >= 0 {                          // from the end: the earlier positions stay right
+            f: Found = self.matches[i]
+            self.buffer.delete(f.start, f.end, cursor=before, group=true)
+            self.buffer.insert(f.start, String(texts[i]), cursor=before, group=true)
+            i = i - 1
+        }
+        self.buffer.seal()
+        self.cursor = self.buffer.clamp(self.cursor)
+        self.anchor = self.cursor.copy()
+        self._changed()
+        return n
+    }
+
+    ---
+    Show the find bar (Ctrl+F; `replace=true`: with the replace field,
+    Ctrl+H) and give it the keys. The selected text (on one line) is what
+    it searches for.
+    ---
+    define open_find(self, replace: Bool = false) -> FindBar {
+        if self.find_bar == null { self.find_bar = FindBar(self) }
+        self.find_bar.open(replace)
+        return self.find_bar
+    }
+
+    --- Hide the find bar (Escape) and stop searching. ---
+    define close_find(self) -> void {
+        if self.find_bar != null { self.find_bar.close() }
+    }
+
+    define _finding(self) -> Bool {
+        return self.find_bar != null and self.find_bar.is_open
+    }
+
+    define next_redraw(self) -> Int {
+        if self._finding() and self.find_bar.active and self.focused { return 530 - window.ticks() % 530 }
+        return -1
     }
 
     // ----- moving -----
@@ -904,6 +1195,10 @@ struct CodeEditor : ui.Widget {
         sel_e := self.selection_end()
         has_sel := self.has_selection()
         text_x := self.x + gw + 4
+        self._theme = t
+        mi := self.matches.length() > 0 ? self._first_match_from(Pos(self.top, 0)) : 0
+        find_bg := self._find_color("find_match", "#623315")
+        find_cur := self._find_color("find_current", "#9e6a03")
         win.clip(self.x, self.y, self.width, self.height)
         r := 0
         while r < rows {
@@ -918,7 +1213,22 @@ struct CodeEditor : ui.Widget {
             num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
             self._text(win, num, self.x + gw - (num.length() + 1) * cw, y + 1, num_color)
             win.clip(self.x + gw, self.y, self.width - gw, self.height)
-            if has_sel and i >= sel_s.line and i <= sel_e.line {
+            if mi < self.matches.length() {
+                while mi < self.matches.length() {
+                    f: Found = self.matches[mi]
+                    if f.start.line < i {
+                        mi = mi + 1
+                        continue
+                    }
+                    if f.start.line > i { break }
+                    a := self._vcol(i, f.start.col)
+                    b := self._vcol(i, f.end.col)
+                    is_cur := has_sel and f.start.same(sel_s) and f.end.same(sel_e)
+                    win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, is_cur ? find_cur : find_bg)
+                    mi = mi + 1
+                }
+            }
+            if has_sel and i >= sel_s.line and i <= sel_e.line and self.match_index() < 0 {
                 a := i == sel_s.line ? self._vcol(i, sel_s.col) : 0
                 b := i == sel_e.line ? self._vcol(i, sel_e.col) : self._vcol(i, line.length()) + 1
                 if b > a { win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, self._color("selection")) }
@@ -931,7 +1241,7 @@ struct CodeEditor : ui.Widget {
                 if px > self.x + self.width { break }
                 self._text(win, piece, px, y + 1, self._color(tok.kind))
             }
-            if i == self.cursor.line and self.focused {
+            if i == self.cursor.line and self.focused and not (self._finding() and self.find_bar.active) {
                 cx := text_x + self._vcol(i, self.cursor.col) * cw - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
             }
@@ -940,6 +1250,14 @@ struct CodeEditor : ui.Widget {
         }
         win.unclip()
         self._rows = self._rows_visible()
+        if self._finding() { self.find_bar.draw(win, t) }
+    }
+
+    define _find_color(self, kind: String, fallback: String) -> Int {
+        if not self._palette.has(kind) {
+            self._palette[kind] = window.hex(self.colors.colors.has(kind) ? self.colors.color(kind) : fallback)
+        }
+        return Int(self._palette[kind])
     }
 
     define _text(self, win: window.Window, s: String, x: Int, y: Int, color: Int) -> void {
@@ -951,6 +1269,21 @@ struct CodeEditor : ui.Widget {
     }
 
     define handle(self, e: window.Event) -> Bool {
+        if self._finding() {
+            bar := self.find_bar
+            k := e.kind
+            if k == "mouse_down" or k == "mouse_move" or k == "mouse_up" or k == "wheel" {
+                if bar.contains(e.x, e.y) or bar.dragging() or (k == "mouse_up" and bar.active) {
+                    bar.mouse(e)
+                    if k != "mouse_up" or bar.contains(e.x, e.y) { return true }
+                }
+                if k == "mouse_down" { bar.active = false }       // a click in the text: the keys are the text's
+            } elif bar.active and (k == "key_down" or k == "key_up" or k == "text") {
+                ctrl := e.ctrl or e.meta
+                // Save and the find keys still work from the find bar.
+                if not (k == "key_down" and ctrl and (e.key == "s" or e.key == "f" or e.key == "h")) { return bar.key(e) }
+            }
+        }
         if e.kind == "text" {
             if e.text == "" { return false }
             self.insert(e.text)
@@ -1008,6 +1341,8 @@ struct CodeEditor : ui.Widget {
                 return true
             }
             if k == "/" or k == "slash" { self.toggle_comment(); return true }
+            if k == "f" and not e.shift { self.open_find(false); return true }
+            if k == "h" and not e.shift { self.open_find(true); return true }
             if k == "k" and e.shift {
                 r := self._selected_lines()
                 self._delete_lines(Int(r[0]), Int(r[1]))
@@ -1045,7 +1380,299 @@ struct CodeEditor : ui.Widget {
         if k == "delete" { self._delete_forward(false); return true }
         if k == "return" or k == "enter" or k == "kp_enter" { self._newline(); return true }
         if k == "tab" { self._indent(e.shift); return true }
+        if k == "f3" {
+            if self.search_text == "" and self.find_bar != null and self.find_bar.find_input.text != "" { self.find_bar._search() }
+            self.find_next(e.shift)
+            return true
+        }
+        if k == "escape" and self._finding() {
+            self.close_find()
+            return true
+        }
         if k == "escape" and self.has_selection() { self.move_to(self.cursor); return true }
         return false
+    }
+}
+
+// ===== the find bar =====
+
+---
+The find / replace bar of a `CodeEditor` (Ctrl+F, Ctrl+H), drawn at its
+top right like VS Code's. It has the keys while `active` (a click in the
+text gives them back; Ctrl+F / a click in a field takes them again):
+Enter / Shift+Enter (or F3 / Shift+F3) the next / previous match, Tab
+between the fields, Alt+C match case, Alt+W whole word, Alt+R regex; in the
+replace field Enter replaces one, Ctrl+Alt+Enter all; Escape closes it.
+---
+struct FindBar {
+    editor: CodeEditor
+    is_open: Bool
+    replacing: Bool          // the replace field is shown
+    active: Bool             // it has the keys
+    in_replace: Bool         // ... in the replace field
+    case_sensitive: Bool
+    whole_word: Bool
+    use_regex: Bool
+    find_input: ui.TextInput
+    replace_input: ui.TextInput
+    x: Int
+    y: Int
+    width: Int
+    height: Int
+    _origin: Pos             // where the search started (typing finds from there)
+    _boxes: Map              // button name -> [x, y, w, h], from the last draw
+    _skip: String            // the text an Alt shortcut may also type
+
+    define __init(self, editor: CodeEditor) -> void {
+        self.editor = editor
+        self.is_open = false
+        self.replacing = false
+        self.active = false
+        self.in_replace = false
+        self.case_sensitive = false
+        self.whole_word = false
+        self.use_regex = false
+        self.find_input = ui.TextInput("", placeholder="Find", columns=20)
+        self.replace_input = ui.TextInput("", placeholder="Replace", columns=20)
+        self.x = 0
+        self.y = 0
+        self.width = 0
+        self.height = 0
+        self._origin = Pos(0, 0)
+        self._boxes = {}
+        self._skip = ""
+    }
+
+    --- Show it with the keys in the find field (its text selected); `replace`: with the replace field. ---
+    define open(self, replace: Bool = false) -> void {
+        ed := self.editor
+        if ed.has_selection() and ed.selection_start().line == ed.selection_end().line {
+            self.find_input.text = ed.selected_text()
+        }
+        self.find_input.select_all()
+        self._origin = ed.selection_start()
+        self.is_open = true
+        self.replacing = replace                // (Ctrl+F: find only, as in VS Code)
+        self.active = true
+        self.in_replace = false
+        self._search()
+    }
+
+    --- Hide it; the search stops (its text is kept for next time). ---
+    define close(self) -> void {
+        self.is_open = false
+        self.active = false
+        self.editor.clear_search()
+    }
+
+    // Search again for the find field's text (keeping the options).
+    define _search(self) -> void {
+        self.editor.search(self.find_input.text, case_sensitive=self.case_sensitive, whole_word=self.whole_word, use_regex=self.use_regex)
+    }
+
+    // Typed in the find field: search from where it started.
+    define _retype(self) -> void {
+        self._search()
+        if not self.editor.find_from(self._origin) { self.editor.move_to(self._origin) }
+    }
+
+    define _toggle(self, name: String) -> void {
+        if name == "case" { self.case_sensitive = not self.case_sensitive }
+        if name == "word" { self.whole_word = not self.whole_word }
+        if name == "regex" { self.use_regex = not self.use_regex }
+        self._retype()
+    }
+
+    --- "3 of 12", "No results", "? of 12" (no match selected), or what's wrong with the regex. ---
+    define count_text(self) -> String {
+        ed := self.editor
+        if ed.search_error != "" { return "Invalid regex" }
+        n := ed.matches.length()
+        if self.find_input.text == "" { return "" }
+        if n == 0 { return "No results" }
+        i := ed.match_index()
+        more := n >= _MAX_MATCHES ? "+" : ""
+        return (i >= 0 ? String(i + 1) : "?") + " of " + String(n) + more
+    }
+
+    define _field(self) -> ui.TextInput {
+        return self.in_replace ? self.replace_input : self.find_input
+    }
+
+    --- A key or typed text while it's active; true (it keeps them all). ---
+    define key(self, e: window.Event) -> Bool {
+        ed := self.editor
+        if e.kind == "text" and self._skip != "" {
+            skip := self._skip
+            self._skip = ""
+            if e.text.lower() == skip { return true }
+        }
+        if e.kind == "key_down" {
+            k := e.key
+            ctrl := e.ctrl or e.meta
+            if k == "escape" {
+                self.close()
+                return true
+            }
+            if e.alt and not ctrl and (k == "c" or k == "w" or k == "r") {
+                self._toggle(k == "c" ? "case" : (k == "w" ? "word" : "regex"))
+                self._skip = k
+                return true
+            }
+            if k == "return" or k == "keypad_enter" or k == "enter" or k == "kp_enter" {
+                if self.in_replace {
+                    if ctrl and e.alt { ed.replace_all(self.replace_input.text) } else { ed.replace_next(self.replace_input.text) }
+                } else {
+                    ed.find_next(e.shift)
+                }
+                return true
+            }
+            if k == "f3" {
+                ed.find_next(e.shift)
+                return true
+            }
+            if k == "tab" {
+                if self.replacing {
+                    self.in_replace = not self.in_replace
+                    self._field().select_all()
+                }
+                return true
+            }
+        }
+        field := self._field()
+        before := self.find_input.text
+        field.handle(e)
+        if not self.in_replace and self.find_input.text != before { self._retype() }
+        return true
+    }
+
+    --- True if (px, py) is on the bar. ---
+    define contains(self, px: Int, py: Int) -> Bool {
+        return px >= self.x and py >= self.y and px < self.x + self.width and py < self.y + self.height
+    }
+
+    --- A field is being drag-selected (it keeps the mouse). ---
+    define dragging(self) -> Bool {
+        return self.find_input._dragging or self.replace_input._dragging
+    }
+
+    define _hit(self, name: String, px: Int, py: Int) -> Bool {
+        if not self._boxes.has(name) { return false }
+        b: List = self._boxes[name]
+        return px >= Int(b[0]) and py >= Int(b[1]) and px < Int(b[0]) + Int(b[2]) and py < Int(b[1]) + Int(b[3])
+    }
+
+    --- The mouse on the bar. ---
+    define mouse(self, e: window.Event) -> void {
+        ed := self.editor
+        for f in [self.find_input, self.replace_input] {
+            field: ui.TextInput = f
+            if field == self.replace_input and not self.replacing { continue }
+            if field._dragging or (field.contains(e.x, e.y) and e.kind != "wheel") {
+                if e.kind == "mouse_down" {
+                    self.active = true
+                    self.in_replace = field == self.replace_input
+                }
+                field.handle(e)
+                return
+            }
+        }
+        if e.kind != "mouse_down" or e.button != 1 { return }
+        self.active = true
+        if self._hit("expand", e.x, e.y) {
+            self.replacing = not self.replacing
+            if not self.replacing { self.in_replace = false }
+        } elif self._hit("case", e.x, e.y) {
+            self._toggle("case")
+        } elif self._hit("word", e.x, e.y) {
+            self._toggle("word")
+        } elif self._hit("regex", e.x, e.y) {
+            self._toggle("regex")
+        } elif self._hit("prev", e.x, e.y) {
+            ed.find_next(true)
+        } elif self._hit("next", e.x, e.y) {
+            ed.find_next(false)
+        } elif self._hit("close", e.x, e.y) {
+            self.close()
+        } elif self._hit("one", e.x, e.y) {
+            ed.replace_next(self.replace_input.text)
+        } elif self._hit("all", e.x, e.y) {
+            ed.replace_all(self.replace_input.text)
+        }
+    }
+
+    // A small button: its box remembered, `on` drawn pressed.
+    define _button(self, win: window.Window, t: ui.Theme, name: String, label: String, x: Int, y: Int, w: Int, h: Int, on: Bool = false, enabled: Bool = true) -> void {
+        self._boxes[name] = [x, y, w, h]
+        if on {
+            win.rect(x, y, w, h, ui.mix(t.accent, t.surface, 55))
+            win.rect(x, y, w, h, t.accent, fill=false)
+        }
+        ink := enabled ? t.text : ui.mix(t.text, t.surface, 60)
+        lw := t.text_w(label)
+        win.text(label, x + (w - lw) / 2, y + (h - t.line()) / 2, ink, scale=t.scale, font=t.font)
+    }
+
+    --- Draw it at the top right of the editor. ---
+    define draw(self, win: window.Window, t: ui.Theme) -> void {
+        ed := self.editor
+        cw := t.char_w()
+        lh := t.line()
+        fh := lh + 10                          // a field's height
+        bw := lh + 8                           // a square button
+        pad := 4
+        uni := t.font != null                  // (the built-in font has no arrows)
+        count := self.count_text()
+        count_w := _max(t.text_w("999 of 9999"), t.text_w("No results")) + cw
+        tools := 3 * bw
+        field_w := _max(10 * cw, 26 * cw)
+        self.width = 18 + pad + field_w + pad + count_w + 3 * bw + pad
+        if self.width > ed.width - 8 {
+            field_w = _max(6 * cw, field_w - (self.width - (ed.width - 8)))
+            self.width = 18 + pad + field_w + pad + count_w + 3 * bw + pad
+        }
+        rows := self.replacing ? 2 : 1
+        self.height = pad + rows * fh + (rows - 1) * pad + pad
+        self.x = ed.x + ed.width - self.width - 14
+        if self.x < ed.x { self.x = ed.x }
+        self.y = ed.y
+        x := self.x
+        y := self.y
+        self._boxes = {}
+        win.rect(x + 2, y + 3, self.width, self.height, ui.mix(t.background, window.black(), 55))
+        win.rect(x, y, self.width, self.height, t.surface)
+        win.rect(x, y, self.width, self.height, t.border, fill=false)
+        // ▸ / ▾: the replace field shown or not.
+        self._button(win, t, "expand", uni ? (self.replacing ? "▾" : "▸") : (self.replacing ? "v" : ">"), x + 1, y + pad, 16, self.height - 2 * pad)
+        fx := x + 18 + pad
+        fy := y + pad
+        // The find field, with the three toggles inside its right end.
+        self.find_input.focused = self.active and not self.in_replace and ed.focused
+        self.find_input.measure(t)
+        self.find_input.place(fx, fy, field_w, fh)
+        self.find_input.draw(win, t)
+        if ed.search_error != "" { win.rect(fx, fy, field_w, fh, window.hex("#be1100"), fill=false) }
+        tx := fx + field_w - tools - 2
+        self._button(win, t, "case", "Aa", tx, fy + 2, bw, fh - 4, on=self.case_sensitive)
+        self._button(win, t, "word", "ab", tx + bw, fy + 2, bw, fh - 4, on=self.whole_word)
+        self._button(win, t, "regex", ".*", tx + 2 * bw, fy + 2, bw, fh - 4, on=self.use_regex)
+        cx := fx + field_w + pad
+        ink := count == "No results" or ed.search_error != "" ? window.hex("#f48771") : t.text
+        win.text(count, cx + cw / 2, fy + (fh - lh) / 2, ink, scale=t.scale, font=t.font)
+        bx := cx + count_w
+        some := ed.matches.length() > 0
+        self._button(win, t, "prev", uni ? "↑" : "^", bx, fy, bw, fh, enabled=some)
+        self._button(win, t, "next", uni ? "↓" : "v", bx + bw, fy, bw, fh, enabled=some)
+        self._button(win, t, "close", uni ? "×" : "x", bx + 2 * bw, fy, bw, fh)
+        if self.replacing {
+            ry := fy + fh + pad
+            self.replace_input.focused = self.active and self.in_replace and ed.focused
+            self.replace_input.measure(t)
+            self.replace_input.place(fx, ry, field_w, fh)
+            self.replace_input.draw(win, t)
+            self._button(win, t, "one", "Replace", cx, ry, (count_w + bw) / 2 + cw * 2, fh, enabled=some)
+            ow := (count_w + bw) / 2 + cw * 2
+            self._button(win, t, "all", "All", cx + ow, ry, bx + 3 * bw - cx - ow, fh, enabled=some)
+        }
     }
 }

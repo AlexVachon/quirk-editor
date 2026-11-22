@@ -259,3 +259,149 @@ define test_open_save_modified() -> void {
     app.close()
     fs.remove_tree(dir)
 }
+
+// ───── search ─────
+
+define spans(ed: editor.CodeEditor) -> String {
+    out := []
+    for x in ed.matches {
+        f: editor.Found = x
+        out.append(String(f.start) + "-" + String(f.end))
+    }
+    return " ".join(out)
+}
+
+define test_search_options() -> void {
+    ed := editor.CodeEditor("Foo foo food\nfoo_bar (foo)\nnothing")
+    test.assert_eq(ed.search("foo"), 5)                                     // case ignored
+    test.assert_eq(spans(ed), "1:1-1:4 1:5-1:8 1:9-1:12 2:1-2:4 2:10-2:13")
+    test.assert_eq(ed.search("foo", case_sensitive=true), 4)
+    test.assert_eq(ed.search("foo", whole_word=true), 3)                    // not food, foo_bar
+    test.assert_eq(spans(ed), "1:1-1:4 1:5-1:8 2:10-2:13")
+    test.assert_eq(ed.search("fo+d?", use_regex=true), 5)
+    test.assert_eq(ed.search("^foo", use_regex=true), 2)                    // Foo, foo_bar
+    test.assert_eq(ed.search("(foo", use_regex=true), 0)
+    test.assert_true(ed.search_error != "")
+    test.assert_eq(ed.search("aa"), 0)
+    test.assert_eq(ed.search("é", case_sensitive=true), 0)
+    ed2 := editor.CodeEditor("café x café")                                 // positions in characters
+    ed2.search("café")
+    test.assert_eq(spans(ed2), "1:1-1:5 1:8-1:12")
+    // Edits keep the matches up to date; undo too.
+    ed.search("foo")
+    ed.move_to(P(2, 0))
+    ed.insert("foo ")
+    test.assert_eq(ed.matches.length(), 6)
+    ed.undo()
+    test.assert_eq(ed.matches.length(), 5)
+    ed.clear_search()
+    test.assert_eq(ed.matches.length(), 0)
+}
+
+define test_find_next_and_replace() -> void {
+    ed := editor.CodeEditor("a1 b2 a3\na4")
+    ed.search("a[0-9]", use_regex=true)
+    test.assert_eq(ed.match_index(), -1)
+    ed.move_to(P(0, 2))
+    test.assert_true(ed.find_next())
+    test.assert_eq(ed.selected_text(), "a3")
+    test.assert_eq(ed.match_index(), 1)
+    ed.find_next()
+    test.assert_eq(ed.selected_text(), "a4")
+    ed.find_next()                                                          // round to the first
+    test.assert_eq(ed.match_index(), 0)
+    ed.find_next(backward=true)                                             // and back to the last
+    test.assert_eq(ed.match_index(), 2)
+    // Replace one (groups), then the next is selected.
+    ed.search("a([0-9])", use_regex=true)
+    ed.find_from(P(0, 0))
+    test.assert_true(ed.replace_next("<\\1>"))
+    test.assert_eq(ed.buffer.line(0), "<1> b2 a3")
+    test.assert_eq(ed.selected_text(), "a3")
+    // Replace all: one undo step.
+    test.assert_eq(ed.replace_all("[\\0]"), 2)
+    test.assert_eq(ed.buffer.text(), "<1> b2 [a3]\n[a4]")
+    test.assert_eq(ed.matches.length(), 2)                                  // (a3, a4 are still in the text)
+    ed.undo()
+    test.assert_eq(ed.buffer.text(), "<1> b2 a3\na4")
+    ed.search("b2")
+    ed.find_from(P(0, 0))
+    ed.replace_all("x")
+    test.assert_eq(ed.buffer.line(0), "<1> x a3")
+    test.assert_eq(ed.matches.length(), 0)
+    test.assert_true(not ed.find_next())
+}
+
+define test_find_bar_keys() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("let x = 1\nlet y = x + x\nprint(X)")
+    app := new_app(ed)
+    app.draw()
+    // A word selected: Ctrl+F searches for it.
+    ed.select(P(0, 4), P(0, 5))
+    key(app, "f", ctrl=true)
+    bar := ed.find_bar
+    test.assert_true(bar.is_open and bar.active)
+    test.assert_eq(bar.find_input.text, "x")
+    test.assert_eq(ed.matches.length(), 4)
+    app.draw()
+    test.assert_eq(bar.count_text(), "1 of 4")
+    // Typing goes to the field (not the text), and searches from where it started.
+    typed(app, "z")
+    test.assert_eq(bar.find_input.text, "z")                                // (its text was selected)
+    test.assert_eq(ed.buffer.line(0), "let x = 1")
+    test.assert_eq(bar.count_text(), "No results")
+    key(app, "backspace")
+    typed(app, "x")
+    key(app, "c", alt=true)                                                 // match case: not X
+    typed(app, "c")                                                         // (Alt's echo is skipped)
+    test.assert_eq(bar.find_input.text, "x")
+    test.assert_eq(ed.matches.length(), 3)
+    key(app, "return")
+    test.assert_eq(String(ed.selection_start()), "2:9")
+    key(app, "return", shift=true)
+    test.assert_eq(String(ed.selection_start()), "1:5")
+    key(app, "f3")
+    test.assert_eq(String(ed.selection_start()), "2:9")
+    // Ctrl+H: the replace field; Tab to it; Enter replaces one, Ctrl+Alt+Enter all.
+    key(app, "h", ctrl=true)
+    test.assert_true(bar.replacing)
+    key(app, "tab")
+    test.assert_true(bar.in_replace)
+    typed(app, "w")
+    key(app, "return")
+    test.assert_eq(ed.buffer.line(1), "let y = w + x")
+    key(app, "return", ctrl=true, alt=true)
+    test.assert_eq(ed.buffer.text(), "let w = 1\nlet y = w + w\nprint(X)")
+    test.assert_eq(bar.count_text(), "No results")
+    app.draw()
+    // Clicks: the buttons drawn are where the mouse finds them.
+    ed.move_to(P(0, 0))
+    bar.active = true
+    bar.in_replace = false
+    bar.find_input.select_all()
+    typed(app, "let")
+    app.draw()
+    b: List = bar._boxes["next"]
+    e := window.Event("mouse_down")
+    e.x = Int(b[0]) + 2
+    e.y = Int(b[1]) + 2
+    e.button = 1
+    e.clicks = 1
+    app.dispatch(e)
+    test.assert_eq(String(ed.selection_start()), "2:1")
+    // A click in the text: the keys are the text's again (the bar stays).
+    e2 := window.Event("mouse_down")
+    e2.x = ed.x + ed.width / 2
+    e2.y = ed.y + ed.height - 10
+    e2.button = 1
+    e2.clicks = 1
+    app.dispatch(e2)
+    test.assert_true(not bar.active)
+    test.assert_true(bar.is_open)
+    // Escape in the text closes it.
+    key(app, "escape")
+    test.assert_true(not bar.is_open)
+    test.assert_eq(ed.matches.length(), 0)
+    app.close()
+}

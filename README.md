@@ -31,10 +31,20 @@ app.run()
   Ctrl+Shift+Z; Ctrl+S (`on_save`, else `save()`).
 - **Mouse:** click, Shift+click, drag, double-click a word, triple-click a line;
   the wheel scrolls (Shift: sideways).
+- **Find / replace:** Ctrl+F (the selected text is searched for), Ctrl+H with a
+  replace field — a bar at the top right, like VS Code's: Enter / Shift+Enter
+  or F3 / Shift+F3 the next / previous match, Alt+C match case, Alt+W whole
+  word, Alt+R regex (POSIX extended, `\1` groups in the replacement), Enter in
+  the replace field replaces one, Ctrl+Alt+Enter all (one undo step); Escape
+  closes it. Every match is highlighted and kept up to date as you edit.
+  From code: `search(text, case_sensitive, whole_word, use_regex)` → the count,
+  `matches` (`Found`: `start`, `end`, `groups`), `find_next(backward)`,
+  `find_from(pos)`, `replace_next(text)`, `replace_all(text)`, `clear_search()`,
+  `open_find(replace)`.
 - `font`: a monospaced `window.Font` (default: the built-in 8x16 one);
   `set_theme(syntax.light())`; `tab_size` (4).
 
-Needs Quirk 7.60.0 (List.insert / remove_at) and `ui` 1.11.0 (`takes_tab`).
+Needs Quirk 7.63.0 (regex positions in characters) and `ui` 1.11.0 (`takes_tab`).
 
 ## License
 
