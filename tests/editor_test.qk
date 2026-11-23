@@ -470,3 +470,145 @@ define test_marks_draw_and_tooltip() -> void {
     test.assert_eq(app._tip_text, "undefined variable 'nope'")
     app.close()
 }
+
+// ───── multiple cursors ─────
+
+define carets(ed: editor.CodeEditor) -> String {
+    out := []
+    for x in ed.selections() {
+        sl: editor.Sel = x
+        out.append(sl.empty() ? String(sl.cursor) : String(sl.start()) + "-" + String(sl.end()))
+    }
+    return " ".join(out)
+}
+
+define test_typing_at_every_cursor() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("let a = 1\nlet b = 2\nlet c = 3")
+    app := new_app(ed)
+    ed.move_to(P(0, 4))
+    ed.add_cursor(P(1, 4))
+    ed.add_cursor(P(2, 4))
+    test.assert_eq(ed.cursor_count(), 3)
+    typed(app, "my_")
+    test.assert_eq(ed.buffer.text(), "let my_a = 1\nlet my_b = 2\nlet my_c = 3")
+    test.assert_eq(carets(ed), "1:8 2:8 3:8")
+    key(app, "backspace")
+    test.assert_eq(ed.buffer.text(), "let mya = 1\nlet myb = 2\nlet myc = 3")
+    // Two cursors on one line: the later moves with what the earlier typed.
+    ed.clear_cursors()
+    ed.move_to(P(0, 0))
+    ed.add_cursor(P(0, 3))
+    typed(app, "#")
+    test.assert_eq(ed.buffer.line(0), "#let# mya = 1")
+    // Enter at each: the lines split, indentation kept.
+    ed.clear_cursors()
+    ed2 := editor.CodeEditor("    ab\n    cd")
+    app2 := new_app(ed2)
+    ed2.move_to(P(0, 5))
+    ed2.add_cursor(P(1, 5))
+    key(app2, "return")
+    test.assert_eq(ed2.buffer.text(), "    a\n    b\n    c\n    d")
+    test.assert_eq(carets(ed2), "2:5 4:5")
+    // Undo: one step for all of them.
+    key(app2, "z", ctrl=true)
+    test.assert_eq(ed2.buffer.text(), "    ab\n    cd")
+    test.assert_eq(ed2.cursor_count(), 1)
+    app.close()
+    app2.close()
+}
+
+define test_moving_and_selecting_every_cursor() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("alpha beta\ngamma delta\nx")
+    app := new_app(ed)
+    ed.move_to(P(0, 0))
+    ed.add_cursor(P(1, 0))
+    key(app, "right", ctrl=true, shift=true)                    // select a word at each
+    test.assert_eq(carets(ed), "1:1-1:6 2:1-2:6")
+    typed(app, "W")
+    test.assert_eq(ed.buffer.text(), "W beta\nW delta\nx")
+    key(app, "end")
+    test.assert_eq(carets(ed), "1:7 2:8")
+    key(app, "down")                                             // the second can't: the last line is short
+    test.assert_eq(carets(ed), "2:7 3:2")
+    key(app, "escape")                                           // one cursor again
+    test.assert_eq(ed.cursor_count(), 1)
+    // Cursors that meet become one.
+    ed.move_to(P(0, 0))
+    ed.add_cursor(P(0, 1))
+    key(app, "left")
+    test.assert_eq(ed.cursor_count(), 1)
+    app.close()
+}
+
+define test_ctrl_d_and_select_all_occurrences() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x = foo(foo)\nfoo.bar\nfood")
+    app := new_app(ed)
+    ed.move_to(P(0, 5))
+    key(app, "d", ctrl=true)                                     // the word
+    test.assert_eq(carets(ed), "1:5-1:8")
+    key(app, "d", ctrl=true)
+    key(app, "d", ctrl=true)
+    test.assert_eq(carets(ed), "1:5-1:8 1:9-1:12 2:1-2:4")
+    key(app, "d", ctrl=true)                                     // whole words: not "food" (as VS Code)
+    test.assert_eq(ed.cursor_count(), 3)
+    typed(app, "baz")
+    test.assert_eq(ed.buffer.text(), "x = baz(baz)\nbaz.bar\nfood")
+    // Ctrl+Shift+L: all of them at once.
+    ed.clear_cursors()
+    ed.select(P(1, 0), P(1, 3))                                  // selected by hand: "baz" anywhere
+    key(app, "l", ctrl=true, shift=true)
+    test.assert_eq(ed.cursor_count(), 3)
+    ed.clear_cursors()
+    ed.select(P(2, 0), P(2, 2))                                  // "fo": in "food" only
+    key(app, "l", ctrl=true, shift=true)
+    test.assert_eq(ed.cursor_count(), 1)
+    app.close()
+}
+
+define test_vertical_cursors_clicks_clipboard() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("one\ntwo\nthree\nfour")
+    app := new_app(ed)
+    ed.move_to(P(1, 1))
+    key(app, "down", ctrl=true, alt=true)
+    key(app, "down", ctrl=true, alt=true)
+    test.assert_eq(carets(ed), "2:2 3:2 4:2")
+    key(app, "up", ctrl=true, alt=true)                          // above the top one
+    test.assert_eq(carets(ed), "1:2 2:2 3:2 4:2")
+    // Copy: a line each; paste them back one per cursor.
+    key(app, "end")
+    key(app, "home", shift=true)
+    key(app, "c", ctrl=true)
+    test.assert_eq(window.clipboard(), "one\ntwo\nthree\nfour")
+    key(app, "end")
+    typed(app, " ")
+    key(app, "v", ctrl=true)
+    test.assert_eq(ed.buffer.text(), "one one\ntwo two\nthree three\nfour four")
+    // A plain click: one cursor. Alt+click adds one, Alt+click on it takes it away.
+    ed.draw(app.win, app.theme)
+    cw := ed._char_w()
+    lh := ed._line_h()
+    x0 := ed.x + ed._gutter_w() + 4
+    mouse := fn(px: Int, py: Int, alt: Bool) {
+        e := window.Event("mouse_down")
+        e.x = px
+        e.y = py
+        e.button = 1
+        e.clicks = 1
+        e.alt = alt
+        app.dispatch(e)
+        u := window.Event("mouse_up")
+        u.button = 1
+        app.dispatch(u)
+    }
+    mouse(x0 + cw / 3, ed.y + lh / 2, false)
+    test.assert_eq(ed.cursor_count(), 1)
+    mouse(x0 + 2 * cw + cw / 3, ed.y + lh + lh / 2, true)
+    test.assert_eq(carets(ed), "1:1 2:3")
+    mouse(x0 + 2 * cw + cw / 3, ed.y + lh + lh / 2, true)
+    test.assert_eq(ed.cursor_count(), 1)
+    app.close()
+}

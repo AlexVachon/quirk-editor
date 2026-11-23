@@ -96,11 +96,17 @@ struct TextBuffer {
     _redo: List
     _open: Bool          // the last group still takes edits (typing)
     _next_version: Int
+    _batch: Bool         // begin_batch .. end_batch: every edit in one group
+    _batch_group: List
+    _log: List           // (non-null) every edit made is appended here too
 
     define __init(self, text: String = "") -> void {
         self.lines = []
         self.version = 0
         self._next_version = 1
+        self._batch = false
+        self._batch_group = null
+        self._log = null
         self.set_text(text)
     }
 
@@ -184,7 +190,39 @@ struct TextBuffer {
 
     --- End the current undo step: the next edit starts a new one. ---
     define seal(self) -> void {
+        if not self._batch { self._open = false }
+    }
+
+    ---
+    Until `end_batch()`, every edit joins one undo step (an edit at each of
+    several cursors is one keystroke: one step to take back).
+    ---
+    define begin_batch(self) -> void {
         self._open = false
+        self._batch = true
+        self._batch_group = null
+    }
+
+    define end_batch(self) -> void {
+        self._batch = false
+        self._batch_group = null
+        self._open = false
+    }
+
+    --- Where `p` is after edit `ed` (text put in or taken out before it moves it). ---
+    define map_pos(self, p: Pos, ed: _Edit) -> Pos {
+        if ed.kind == "insert" {
+            if p.before(ed.at) { return p }
+            end := self._end_of(ed.at, ed.text)
+            if p.line == ed.at.line { return Pos(end.line, end.col + (p.col - ed.at.col)) }
+            return Pos(p.line + (end.line - ed.at.line), p.col)
+        }
+        s := ed.at
+        e := self._end_of(ed.at, ed.text)
+        if p.before(s) { return p }
+        if p.before(e) { return s.copy() }
+        if p.line == e.line { return Pos(s.line, s.col + (p.col - e.col)) }
+        return Pos(p.line - (e.line - s.line), p.col)
     }
 
     define can_undo(self) -> Bool {
@@ -245,6 +283,19 @@ struct TextBuffer {
     }
 
     define _record(self, ed: _Edit, group: Bool) -> void {
+        if self._log != null { self._log.append(ed) }
+        if self._batch {
+            self._redo = []
+            if self._batch_group == null {
+                self._batch_group = [ed]
+                self._undo.append(self._batch_group)
+                self.version = self._next_version
+                self._next_version = self._next_version + 1
+            } else {
+                self._batch_group.append(ed)
+            }
+            return
+        }
         self._redo = []
         if group and self._open and self._undo.length() > 0 {
             last: List = self._undo[self._undo.length() - 1]
@@ -301,6 +352,33 @@ struct TextBuffer {
             i = i - 1
         }
         self.lines[s.line] = head + tail
+    }
+}
+
+// ===== multiple cursors =====
+
+--- One of the cursors: where it is (`cursor`), where its selection starts (`anchor`). ---
+struct Sel {
+    anchor: Pos
+    cursor: Pos
+    goal: Int                // the column Up / Down keep (-1: the cursor's)
+
+    define __init(self, anchor: Pos, cursor: Pos) -> void {
+        self.anchor = anchor
+        self.cursor = cursor
+        self.goal = -1
+    }
+
+    define start(self) -> Pos {
+        return _min_pos(self.anchor, self.cursor)
+    }
+
+    define end(self) -> Pos {
+        return _max_pos(self.anchor, self.cursor)
+    }
+
+    define empty(self) -> Bool {
+        return self.anchor.same(self.cursor)
     }
 }
 
@@ -443,6 +521,8 @@ struct CodeEditor : ui.Widget {
     matches: List            // the Founds of the search, in order
     find_bar: FindBar        // Ctrl+F / Ctrl+H (null until first opened)
     marks: List              // the Marks shown (diagnostics), by line
+    extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
+    _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
     _line_count: Int         // lines before the last edit (marks below it move with it)
     _theme: ui.Theme
 
@@ -475,6 +555,8 @@ struct CodeEditor : ui.Widget {
         self.matches = []
         self.find_bar = null
         self.marks = []
+        self.extra = []
+        self._word_mode = false
         self._line_count = self.buffer.line_count()
         self._theme = null
         self.focusable = true
@@ -854,6 +936,304 @@ struct CodeEditor : ui.Widget {
         self._scroll_to_cursor()
         if self.on_change != null { self.on_change(self) }
         if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // ----- multiple cursors -----
+
+    --- How many cursors there are (1 + the extra ones). ---
+    define cursor_count(self) -> Int {
+        return 1 + self.extra.length()
+    }
+
+    --- Every cursor as a `Sel`, in the text's order. ---
+    define selections(self) -> List {
+        out := [Sel(self.anchor.copy(), self.cursor.copy())]
+        for x in self.extra {
+            sl: Sel = x
+            out.append(Sel(sl.anchor.copy(), sl.cursor.copy()))
+        }
+        return self._sorted(out)
+    }
+
+    --- One cursor again (the main one). ---
+    define clear_cursors(self) -> void {
+        self.extra = []
+    }
+
+    ---
+    Another cursor at `p` (Alt+click); with `select_to`, its selection from
+    `p` to there. The new one becomes the main cursor (the view follows it).
+    ---
+    define add_cursor(self, p: Pos, select_to: Pos = null) -> void {
+        a := self.buffer.clamp(p)
+        b := select_to != null ? self.buffer.clamp(select_to) : a.copy()
+        self.extra.append(Sel(self.anchor.copy(), self.cursor.copy()))
+        self.anchor = a
+        self.cursor = b
+        self._merge()
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    --- Alt+click on a cursor that's there: it goes (not the last one). ---
+    define remove_cursor_at(self, p: Pos) -> Bool {
+        kept := []
+        gone := false
+        for x in self.extra {
+            sl: Sel = x
+            if sl.cursor.same(p) { gone = true } else { kept.append(sl) }
+        }
+        if gone {
+            self.extra = kept
+            return true
+        }
+        if self.cursor.same(p) and self.extra.length() > 0 {
+            last: Sel = self.extra.pop()
+            self.anchor = last.anchor
+            self.cursor = last.cursor
+            return true
+        }
+        return false
+    }
+
+    // The word around the main cursor, selected (Ctrl+D the first time); false if there's none.
+    define _select_word(self) -> Bool {
+        line := self.buffer.line(self.cursor.line)
+        c := self.cursor.col
+        a := c
+        while a > 0 and _is_word(line[a - 1]) { a = a - 1 }
+        b := c
+        while b < line.length() and _is_word(line[b]) { b = b + 1 }
+        if a == b { return false }
+        self.select(Pos(self.cursor.line, a), Pos(self.cursor.line, b))
+        return true
+    }
+
+    // Where `text` is next after `from` (going round), skipping the selections there are; null: nowhere else.
+    define _next_occurrence(self, text: String, from: Pos, whole: Bool = false) -> List {
+        n := self.buffer.line_count()
+        taken := self.selections()
+        tries := 0
+        line := from.line
+        col := from.col
+        while tries <= n {
+            s := self.buffer.line(line)
+            at := s.find(text, col)
+            while at >= 0 {
+                a := Pos(line, at)
+                b := Pos(line, at + text.length())
+                free := not whole or _word_at(s, at, at + text.length())
+                for x in taken {
+                    sl: Sel = x
+                    if sl.start().same(a) and sl.end().same(b) { free = false }
+                }
+                if free { return [a, b] }
+                at = s.find(text, at + 1)
+            }
+            line = line + 1
+            col = 0
+            if line >= n { line = 0 }
+            tries = tries + 1
+        }
+        return null
+    }
+
+    ---
+    Ctrl+D: with nothing selected, the word at the cursor; then the next
+    place the selected text is, as one more cursor. False when there's none.
+    ---
+    define select_next_occurrence(self) -> Bool {
+        if not self.has_selection() {
+            self._word_mode = self._select_word()
+            return self._word_mode
+        }
+        if self.extra.length() == 0 and not self._word_mode_kept() { self._word_mode = false }
+        text := self.selected_text()
+        if text.contains("\n") { return false }
+        last := self.selection_end()
+        for x in self.extra {
+            sl: Sel = x
+            if last.before(sl.end()) { last = sl.end() }
+        }
+        found := self._next_occurrence(text, last, whole=self._word_mode)
+        if found == null { return false }
+        self.add_cursor(found[0], select_to=found[1])
+        return true
+    }
+
+    // The single selection is still the word Ctrl+D picked (not one made since).
+    define _word_mode_kept(self) -> Bool {
+        if not self._word_mode or not self.has_selection() { return false }
+        line := self.buffer.line(self.cursor.line)
+        a := self.selection_start()
+        b := self.selection_end()
+        return a.line == b.line and _word_at(line, a.col, b.col)
+    }
+
+    --- Ctrl+Shift+L: every place the selected text (or the word at the cursor) is, each a cursor. ---
+    define select_all_occurrences(self) -> Int {
+        if not self.has_selection() and not self._select_word() { return 0 }
+        text := self.selected_text()
+        if text.contains("\n") { return 1 }
+        while self._next_occurrence(text, self.selection_end(), whole=self._word_mode) != null {
+            if not self.select_next_occurrence() { break }
+        }
+        return self.cursor_count()
+    }
+
+    --- Ctrl+Alt+Up / Down: one more cursor on the line above / below the cursors, at the main one's column. ---
+    define add_cursor_vertical(self, by: Int) -> Bool {
+        sels := self.selections()
+        edge: Sel = by < 0 ? sels[0] : sels[sels.length() - 1]
+        line := edge.cursor.line + by
+        if line < 0 or line >= self.buffer.line_count() { return false }
+        goal := self._vcol(self.cursor.line, self.cursor.col)
+        p := Pos(line, self._col_at_vcol(line, goal))
+        self.extra.append(Sel(self.anchor.copy(), self.cursor.copy()))
+        self.anchor = p
+        self.cursor = p.copy()
+        self._merge()
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+        return true
+    }
+
+    define _sorted(self, sels: List) -> List {
+        out := []
+        for x in sels { out.append(x) }
+        out.sort(fn(a, b) {
+            x: Sel = a
+            y: Sel = b
+            p := x.start()
+            q := y.start()
+            if p.line != q.line { return p.line - q.line }
+            return p.col - q.col
+        })
+        return out
+    }
+
+    // Cursors at the same place, or selections that overlap, become one.
+    define _merge(self) -> void {
+        if self.extra.length() == 0 { return }
+        main := Sel(self.anchor.copy(), self.cursor.copy())
+        all := [main]
+        for x in self.extra { all.append(x) }
+        sorted := self._sorted(all)
+        out := []
+        main_at := -1
+        for x in sorted {
+            sl: Sel = x
+            if out.length() > 0 {
+                prev: Sel = out[out.length() - 1]
+                touching := sl.start().before(prev.end()) or sl.start().same(prev.end())
+                if touching and (sl.start().before(prev.end()) or (sl.empty() and prev.empty()) or sl.start().same(prev.start())) {
+                    // Overlap: one selection over both, keeping the main cursor's side.
+                    if prev.end().before(sl.end()) {
+                        if prev.cursor.before(prev.anchor) { prev.anchor = sl.end() } else { prev.cursor = sl.end() }
+                    }
+                    if sl == main { main_at = out.length() - 1 }
+                    continue
+                }
+            }
+            if sl == main { main_at = out.length() }
+            out.append(sl)
+        }
+        if main_at < 0 { main_at = 0 }
+        m: Sel = out[main_at]
+        self.anchor = m.anchor
+        self.cursor = m.cursor
+        rest := []
+        i := 0
+        while i < out.length() {
+            if i != main_at { rest.append(out[i]) }
+            i = i + 1
+        }
+        self.extra = rest
+    }
+
+    ---
+    Run `op(i)` at every cursor (i: its place in the text's order), the
+    last one first; the cursors after each move with what it changed. One
+    undo step for all.
+    ---
+    define _each(self, op: Callable) -> void {
+        main := Sel(self.anchor.copy(), self.cursor.copy())
+        main.goal = self._goal_col
+        all := [main]
+        for x in self.extra { all.append(x) }
+        order := self._sorted(all)
+        self.buffer.begin_batch()
+        done := []
+        i := order.length() - 1
+        while i >= 0 {
+            sl: Sel = order[i]
+            self.anchor = sl.anchor
+            self.cursor = sl.cursor
+            self._goal_col = sl.goal
+            self.buffer._log = []
+            op(i)
+            log: List = self.buffer._log
+            self.buffer._log = null
+            for d in done {
+                o: Sel = d
+                for ed in log {
+                    e: _Edit = ed
+                    o.cursor = self.buffer.map_pos(o.cursor, e)
+                    o.anchor = self.buffer.map_pos(o.anchor, e)
+                }
+            }
+            sl.anchor = self.anchor.copy()
+            sl.cursor = self.cursor.copy()
+            sl.goal = self._goal_col
+            done.append(sl)
+            i = i - 1
+        }
+        self.buffer.end_batch()
+        self.anchor = main.anchor
+        self.cursor = main.cursor
+        self._goal_col = main.goal
+        rest := []
+        for x in all {
+            if x != main { rest.append(x) }
+        }
+        self.extra = rest
+        self._merge()
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // Ctrl+C with several cursors: their selections (or lines), in order, a line each.
+    define _copy_all(self) -> void {
+        parts := []
+        for x in self.selections() {
+            sl: Sel = x
+            parts.append(sl.empty() ? self.buffer.line(sl.cursor.line) : self.buffer.get(sl.start(), sl.end()))
+        }
+        window.set_clipboard("\n".join(parts))
+    }
+
+    // Ctrl+V with several cursors: as many lines as cursors — one each; else all of it at each.
+    define _paste_all(self) -> void {
+        s := window.clipboard().replace("\r\n", "\n")
+        if s == "" { return }
+        lines := s.split("\n")
+        each := lines.length() == self.cursor_count()
+        self._each(fn(i) {
+            idx: Int = i
+            self.insert(each ? String(lines[idx]) : s)
+        })
+        self.buffer.seal()
+    }
+
+    // The keys every cursor follows (the rest are the main cursor's: the others go first).
+    define _multi_key(self, e: window.Event) -> Bool {
+        k := e.key
+        ctrl := e.ctrl or e.meta
+        if e.alt { return false }
+        moves := k == "left" or k == "right" or k == "backspace" or k == "delete"
+        if ctrl { return moves }
+        return moves or k == "up" or k == "down" or k == "home" or k == "end" or k == "return" or
+               k == "enter" or k == "kp_enter" or k == "tab"
     }
 
     // ----- marks -----
@@ -1402,7 +1782,23 @@ struct CodeEditor : ui.Widget {
                 self._squiggle(win, text_x + a * cw - self.scroll_x, y + lh - 2, _max(cw, (b - a) * cw), self._mark_color(mk.level))
                 ki = ki + 1
             }
-            if i == self.cursor.line and self.focused and not (self._finding() and self.find_bar.active) {
+            caret_on := self.focused and not (self._finding() and self.find_bar.active)
+            for x in self.extra {
+                sl: Sel = x
+                if not sl.empty() {
+                    s0 := sl.start()
+                    s1 := sl.end()
+                    if i >= s0.line and i <= s1.line {
+                        a := i == s0.line ? self._vcol(i, s0.col) : 0
+                        b := i == s1.line ? self._vcol(i, s1.col) : self._vcol(i, line.length()) + 1
+                        if b > a { win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, self._color("selection")) }
+                    }
+                }
+                if caret_on and sl.cursor.line == i {
+                    win.rect(text_x + self._vcol(i, sl.cursor.col) * cw - self.scroll_x, y, 2, lh, self._color("cursor"))
+                }
+            }
+            if i == self.cursor.line and caret_on {
                 cx := text_x + self._vcol(i, self.cursor.col) * cw - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
             }
@@ -1447,12 +1843,23 @@ struct CodeEditor : ui.Widget {
         }
         if e.kind == "text" {
             if e.text == "" { return false }
-            self.insert(e.text)
+            if self.extra.length() > 0 {
+                text := e.text
+                self._each(fn(i) { self.insert(text) })
+            } else {
+                self.insert(e.text)
+            }
             return true
         }
-        if e.kind == "key_down" { return self._key(e) }
+        if e.kind == "key_down" { return self._keys(e) }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
             p := self.pos_at(e.x, e.y)
+            if e.alt and e.clicks <= 1 {
+                // Alt+click: one more cursor here (or the one here goes).
+                if not self.remove_cursor_at(p) { self.add_cursor(p) }
+                return true
+            }
+            self.extra = []
             if e.clicks == 2 {
                 line := self.buffer.line(p.line)
                 self.select(Pos(p.line, self._word_left(line, p.col < line.length() and _is_word(line[p.col]) ? p.col + 1 : p.col)),
@@ -1484,6 +1891,49 @@ struct CodeEditor : ui.Widget {
             return true
         }
         return false
+    }
+
+    // The keys: the multiple-cursor ones, then each cursor (or the main one).
+    define _keys(self, e: window.Event) -> Bool {
+        k := e.key
+        ctrl := e.ctrl or e.meta
+        if ctrl and not e.alt and k == "d" and not e.shift {
+            self.select_next_occurrence()
+            return true
+        }
+        if ctrl and e.shift and not e.alt and k == "l" {
+            self.select_all_occurrences()
+            return true
+        }
+        if ctrl and e.alt and (k == "up" or k == "down") {
+            self.add_cursor_vertical(k == "up" ? -1 : 1)
+            return true
+        }
+        if self.extra.length() > 0 {
+            if k == "escape" {
+                self.extra = []
+                return true
+            }
+            if ctrl and not e.alt and not e.shift and k == "c" {
+                self._copy_all()
+                return true
+            }
+            if ctrl and not e.alt and not e.shift and k == "x" {
+                self._copy_all()
+                self._each(fn(i) { self.delete_selection() })
+                return true
+            }
+            if ctrl and not e.alt and not e.shift and k == "v" {
+                self._paste_all()
+                return true
+            }
+            if self._multi_key(e) {
+                self._each(fn(i) { self._key(e) })
+                return true
+            }
+            self.extra = []                              // (another key: the main cursor's alone)
+        }
+        return self._key(e)
     }
 
     define _key(self, e: window.Event) -> Bool {

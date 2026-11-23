@@ -41,6 +41,17 @@ app.run()
   `matches` (`Found`: `start`, `end`, `groups`), `find_next(backward)`,
   `find_from(pos)`, `replace_next(text)`, `replace_all(text)`, `clear_search()`,
   `open_find(replace)`.
+- **Multiple cursors:** Alt+click adds a cursor (Alt+click on it takes it
+  away), Ctrl+Alt+Up / Down one on the line above / below, Ctrl+D the word
+  at the cursor then each next place it is (whole words, as VS Code; any
+  text you selected yourself), Ctrl+Shift+L all of them; Escape or a click
+  goes back to one. Typing, Backspace / Delete, Enter, Tab, the arrows,
+  Home / End (with Shift: selecting) happen at every cursor — one undo
+  step; Ctrl+C / X copy a line per cursor and Ctrl+V gives one back to each
+  when the counts match. From code: `add_cursor(pos, select_to)`,
+  `add_cursor_vertical(by)`, `select_next_occurrence()`,
+  `select_all_occurrences()`, `selections()` (`Sel`), `cursor_count()`,
+  `clear_cursors()`.
 - **Marks** (diagnostics): `set_marks([editor.Mark(line, col, message,
   level="error", end_col=-1)])` draws a wavy line under the word at `col`
   (red errors, yellow warnings, blue info), the message as the tooltip;
