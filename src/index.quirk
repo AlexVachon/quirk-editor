@@ -1627,6 +1627,22 @@ struct CodeEditor : ui.Widget {
         return 8
     }
 
+    ---
+    A character's exact width (a fraction of a pixel at most screen
+    scales: 15 px JetBrains Mono at 125% is 9.0 logical px only rounded).
+    Columns are placed with it, the way the font places its glyphs —
+    `_char_w()` (rounded) drifted a pixel every few characters.
+    ---
+    define _char_wf(self) -> Double {
+        if self.font == null { return 8.0 }
+        return Double(self.font.width("m" * 64)) / 64.0
+    }
+
+    --- Where (visual) column `vcol` starts, in pixels from the text's left edge. ---
+    define _col_x(self, vcol: Int) -> Int {
+        return Int(Double(vcol) * self._char_wf() + 0.5)
+    }
+
     define _line_h(self) -> Int {
         if self.font != null { return self.font.line_height + 2 }
         return 18
@@ -1676,7 +1692,7 @@ struct CodeEditor : ui.Widget {
         if line < 0 { line = 0 }
         if line >= self.buffer.line_count() { return self.buffer.end() }
         x := px - self.x - self._gutter_w() - 4 + self.scroll_x
-        vcol := (x + self._char_w() / 2) / self._char_w()
+        vcol := Int(Double(x) / self._char_wf() + 0.5)
         return Pos(line, self._col_at_vcol(line, vcol < 0 ? 0 : vcol))
     }
 
@@ -1686,7 +1702,7 @@ struct CodeEditor : ui.Widget {
         if self.cursor.line >= self.top + rows { self.top = self.cursor.line - rows + 1 }
         if self.top < 0 { self.top = 0 }
         text_w := self.width - self._gutter_w() - 8
-        x := self._vcol(self.cursor.line, self.cursor.col) * self._char_w()
+        x := self._col_x(self._vcol(self.cursor.line, self.cursor.col))
         if x < self.scroll_x { self.scroll_x = x }
         if text_w > 0 and x > self.scroll_x + text_w - self._char_w() { self.scroll_x = x - text_w + self._char_w() * 4 }
         if self.scroll_x < 0 { self.scroll_x = 0 }
@@ -1752,20 +1768,20 @@ struct CodeEditor : ui.Widget {
                     a := self._vcol(i, f.start.col)
                     b := self._vcol(i, f.end.col)
                     is_cur := has_sel and f.start.same(sel_s) and f.end.same(sel_e)
-                    win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, is_cur ? find_cur : find_bg)
+                    win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, is_cur ? find_cur : find_bg)
                     mi = mi + 1
                 }
             }
             if has_sel and i >= sel_s.line and i <= sel_e.line and self.match_index() < 0 {
                 a := i == sel_s.line ? self._vcol(i, sel_s.col) : 0
                 b := i == sel_e.line ? self._vcol(i, sel_e.col) : self._vcol(i, line.length()) + 1
-                if b > a { win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, self._color("selection")) }
+                if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
             }
             for tk in self.highlighter.tokens(self.buffer.lines, i) {
                 tok: syntax.Token = tk
                 piece := line.substring(tok.start, tok.end)
                 if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
-                px := text_x + self._vcol(i, tok.start) * cw - self.scroll_x
+                px := text_x + self._col_x(self._vcol(i, tok.start)) - self.scroll_x
                 if px > self.x + self.width { break }
                 self._text(win, piece, px, y + 1, self._color(tok.kind))
             }
@@ -1779,7 +1795,7 @@ struct CodeEditor : ui.Widget {
                 span := self._mark_span(mk)
                 a := self._vcol(i, Int(span[0]))
                 b := self._vcol(i, Int(span[1]))
-                self._squiggle(win, text_x + a * cw - self.scroll_x, y + lh - 2, _max(cw, (b - a) * cw), self._mark_color(mk.level))
+                self._squiggle(win, text_x + self._col_x(a) - self.scroll_x, y + lh - 2, _max(cw, self._col_x(b) - self._col_x(a)), self._mark_color(mk.level))
                 ki = ki + 1
             }
             caret_on := self.focused and not (self._finding() and self.find_bar.active)
@@ -1791,15 +1807,15 @@ struct CodeEditor : ui.Widget {
                     if i >= s0.line and i <= s1.line {
                         a := i == s0.line ? self._vcol(i, s0.col) : 0
                         b := i == s1.line ? self._vcol(i, s1.col) : self._vcol(i, line.length()) + 1
-                        if b > a { win.rect(text_x + a * cw - self.scroll_x, y, (b - a) * cw, lh, self._color("selection")) }
+                        if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
                     }
                 }
                 if caret_on and sl.cursor.line == i {
-                    win.rect(text_x + self._vcol(i, sl.cursor.col) * cw - self.scroll_x, y, 2, lh, self._color("cursor"))
+                    win.rect(text_x + self._col_x(self._vcol(i, sl.cursor.col)) - self.scroll_x, y, 2, lh, self._color("cursor"))
                 }
             }
             if i == self.cursor.line and caret_on {
-                cx := text_x + self._vcol(i, self.cursor.col) * cw - self.scroll_x
+                cx := text_x + self._col_x(self._vcol(i, self.cursor.col)) - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
             }
             win.clip(self.x, self.y, self.width, self.height)

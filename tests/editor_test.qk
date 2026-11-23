@@ -612,3 +612,21 @@ define test_vertical_cursors_clicks_clipboard() -> void {
     test.assert_eq(ed.cursor_count(), 1)
     app.close()
 }
+
+// A font whose characters are a fraction of a pixel wide (DejaVu Sans Mono
+// at 13 px: 7.83): columns placed with the exact width, so the caret after
+// 40 characters is where the text ends — with the rounded width (8) it was
+// 7 px past it.
+define test_columns_follow_fractional_char_widths() -> void {
+    path := "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+    if not window.available() or not fs.is_file(path) { return }
+    w := window.open("t", 400, 200, headless=true)
+    font := window.load_font(path, 13)
+    ed := editor.CodeEditor("a" * 40)
+    ed.font = font
+    text_w := font.width("a" * 40)
+    test.assert_true(font.width("m") * 40 - text_w >= 4)          // (the old way's drift)
+    gap := ed._col_x(40) - text_w
+    test.assert_true(gap >= -1 and gap <= 1, "caret " + String(ed._col_x(40)) + " text " + String(text_w))
+    w.close()
+}
