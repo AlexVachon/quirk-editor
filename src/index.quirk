@@ -24,6 +24,7 @@ from typing.primitives.string use { String }
 from typing.collections.list use { List }
 from typing.collections.map use { Map }
 from .hover use { CardRow, CardStyle, card_rows, markdown_blocks, inline_pieces }
+from .complete use { CompletionItem, match_score, filter_items, kind_icon }
 
 // ===== positions =====
 
@@ -506,6 +507,14 @@ scrolls (Shift: sideways).
   `on_ctrl_click(editor, at)`: Ctrl+click (Cmd on macOS) on a word, the
   cursor moved there first (go to its definition); while Ctrl is held the
   word under the mouse is underlined, as a link.
+  `on_complete(editor, at, trigger)`: suggestions are wanted for the word
+  starting at `at` (typing a name, one of `completion_triggers` such as
+  ".", or Ctrl+Space; `trigger` is that character or ""): answer with
+  `show_completions(at, items)`, now or later. Typing filters them; Up /
+  Down / Page Up / Down pick, Enter or Tab inserts, Escape closes.
+  `on_complete_item(editor, item)` when one is picked (shown first, or Up /
+  Down): say more about it with `show_completion_doc(item, markdown)` — a
+  panel beside the list shows its `detail` (as code) and that.
 ---
 struct CodeEditor : ui.Widget {
     buffer: TextBuffer
@@ -524,6 +533,9 @@ struct CodeEditor : ui.Widget {
     on_save: Callable
     on_hover: Callable
     on_ctrl_click: Callable
+    on_complete: Callable
+    on_complete_item: Callable
+    completion_triggers: List    // characters that ask for suggestions at once (".")
     saved_version: Int
     _goal_col: Int
     _dragging: Bool
@@ -555,6 +567,17 @@ struct CodeEditor : ui.Widget {
     _mx: Int
     _my: Int
     _ctrl: Bool              // Ctrl (Cmd) held: from the keys (mouse events don't say)
+    _comp_items: List        // the suggestions given (CompletionItems)
+    _comp_shown: List        // those that match what's typed: [item, matched indexes]
+    _comp_at: Pos            // where the word they complete starts
+    _comp_asked: Pos         // the place last asked about (null: none)
+    _comp_sel: Int
+    _comp_top: Int
+    _comp_box: List          // [x, y, w, h] where they were drawn
+    _comp_told: CompletionItem   // the pick on_complete_item was last told about
+    _doc_key: String
+    _doc_rows: List          // the picked one's panel (CardRows)
+    _doc_box: List
 
     define __init(self, text: String = "", language: syntax.Language = null) -> void {
         super().__init()
@@ -575,6 +598,20 @@ struct CodeEditor : ui.Widget {
         self.on_hover = null
         self.on_ctrl_click = null
         self._ctrl = false
+        self.on_complete = null
+        self.completion_triggers = []
+        self._comp_items = []
+        self._comp_shown = []
+        self._comp_at = null
+        self._comp_asked = null
+        self._comp_sel = 0
+        self._comp_top = 0
+        self._comp_box = []
+        self.on_complete_item = null
+        self._comp_told = null
+        self._doc_key = ""
+        self._doc_rows = []
+        self._doc_box = []
         self._hover_at = null
         self._hover_text = ""
         self.hover_delay = 500
@@ -1346,7 +1383,7 @@ struct CodeEditor : ui.Widget {
 
     --- True when the hover card is drawn (the mouse resting on something to say). ---
     define hover_shown(self) -> Bool {
-        return self.hovered and self.hover_wait() == 0
+        return self.hovered and self.hover_wait() == 0 and not self.completing()
     }
 
     --- The rows of the card the last frame drew ([]: none) — for tests. ---
@@ -1408,6 +1445,368 @@ struct CodeEditor : ui.Widget {
         return px >= bx and py >= by and px < bx + bw and py < by + bh
     }
 
+    // ----- completion -----
+
+    ---
+    The suggestions for the word being typed at `at` (where it starts; as
+    `on_complete` asked): `CompletionItem`s, in the order to show them when
+    nothing is typed yet. Typing on filters them. False (nothing shown)
+    when the cursor has left that word since, or another one was asked.
+    ---
+    define show_completions(self, at: Pos, items: List) -> Bool {
+        a := self._comp_asked
+        if a == null or at == null or a.line != at.line or a.col != at.col { return false }
+        if self.cursor.line != at.line or self.cursor.col < at.col or self.has_selection() { return false }
+        self._comp_items = items
+        self._comp_at = at
+        self._comp_sel = 0
+        self._comp_top = 0
+        self._comp_filter()
+        return self._comp_shown.length() > 0
+    }
+
+    ---
+    Say more about `item` (what `on_complete_item` asked about): its
+    documentation, markdown, shown beside the list with its `detail` while
+    it's picked. True if it's the one picked now.
+    ---
+    define show_completion_doc(self, item: CompletionItem, markdown: String) -> Bool {
+        item.doc = markdown
+        item.resolved = true
+        return item == self.completion()
+    }
+
+    // Tell on_complete_item about the pick when it's a new one.
+    define _comp_tell(self) -> void {
+        item := self.completion()
+        if item == null or item == self._comp_told { return }
+        self._comp_told = item
+        if self.on_complete_item != null { self.on_complete_item(self, item) }
+    }
+
+    --- True while the suggestions are shown. ---
+    define completing(self) -> Bool {
+        return self._comp_shown.length() > 0
+    }
+
+    --- The suggestions shown, best first (`CompletionItem`s). ---
+    define completions(self) -> List {
+        out := []
+        for x in self._comp_shown {
+            e: List = x
+            out.append(e[0])
+        }
+        return out
+    }
+
+    --- The one picked (Up / Down), or null. ---
+    define completion(self) -> CompletionItem {
+        if self._comp_shown.length() == 0 { return null }
+        e: List = self._comp_shown[self._comp_sel]
+        return e[0]
+    }
+
+    --- Ask for suggestions at the cursor now (Ctrl+Space). ---
+    define complete(self) -> void {
+        self._comp_ask("")
+    }
+
+    --- Hide the suggestions. ---
+    define close_completions(self) -> void {
+        self._comp_shown = []
+        self._comp_items = []
+        self._comp_asked = null
+        self._comp_box = []
+        self._comp_told = null
+        self._doc_box = []
+    }
+
+    --- Insert the picked suggestion (Enter / Tab). False when none is shown. ---
+    define accept_completion(self) -> Bool {
+        item := self.completion()
+        if item == null { return false }
+        at := self._comp_at
+        start := item.start >= 0 ? item.start : at.col
+        if start > self.cursor.col { start = self.cursor.col }
+        self.close_completions()
+        self.select(Pos(self.cursor.line, start), self.cursor)
+        self.insert(item.insert)
+        self.buffer.seal()
+        return true
+    }
+
+    // Where the word before the cursor starts.
+    define _word_start(self) -> Pos {
+        line := self.buffer.line(self.cursor.line)
+        c := self.cursor.col
+        while c > 0 and _is_word(line[c - 1]) { c = c - 1 }
+        return Pos(self.cursor.line, c)
+    }
+
+    // Ask `on_complete` about the word at the cursor (`trigger`: the character that asked, "" typed or Ctrl+Space).
+    define _comp_ask(self, trigger: String) -> void {
+        if self.on_complete == null or self.extra.length() > 0 or self.has_selection() { return }
+        at := trigger != "" ? self.cursor.copy() : self._word_start()
+        self._comp_asked = at
+        self.on_complete(self, at, trigger)
+    }
+
+    // After typing `s`: ask, filter what's shown, or close.
+    define _comp_typed(self, s: String) -> void {
+        if self.on_complete == null or self.extra.length() > 0 { return }
+        if self.completion_triggers.count(s) > 0 {
+            self.close_completions()
+            self._comp_ask(s)
+            return
+        }
+        if s.length() == 1 and _is_word(s) {
+            if self._comp_items.length() > 0 {
+                self._comp_filter()
+                if self._comp_shown.length() == 0 { self.close_completions() }
+            } elif self._comp_asked == null {
+                self._comp_ask("")
+            }
+            return
+        }
+        self.close_completions()
+    }
+
+    // The items that match what's typed since `_comp_at`.
+    define _comp_filter(self) -> void {
+        at := self._comp_at
+        if at == null or self.cursor.line != at.line or self.cursor.col < at.col {
+            self.close_completions()
+            return
+        }
+        typed := self.buffer.line(at.line).substring(at.col, self.cursor.col)
+        self._comp_shown = filter_items(self._comp_items, typed)
+        self._comp_sel = 0
+        self._comp_top = 0
+        self._comp_tell()
+    }
+
+    // Keys while suggestions are shown; true if used.
+    define _comp_key(self, e: window.Event) -> Bool {
+        k := e.key
+        n := self._comp_shown.length()
+        rows := _min(n, 10)
+        if k == "down" or k == "up" {
+            self._comp_sel = (self._comp_sel + (k == "down" ? 1 : n - 1)) % n
+        } elif k == "page_down" or k == "pagedown" {
+            self._comp_sel = _min(n - 1, self._comp_sel + rows)
+        } elif k == "page_up" or k == "pageup" {
+            self._comp_sel = _max(0, self._comp_sel - rows)
+        } elif k == "return" or k == "enter" or k == "kp_enter" or k == "keypad_enter" or k == "tab" {
+            return self.accept_completion()
+        } elif k == "escape" {
+            self.close_completions()
+            return true
+        } else {
+            return false
+        }
+        if self._comp_sel < self._comp_top { self._comp_top = self._comp_sel }
+        if self._comp_sel >= self._comp_top + rows { self._comp_top = self._comp_sel - rows + 1 }
+        self._comp_tell()
+        return true
+    }
+
+    define _in_comp(self, px: Int, py: Int) -> Bool {
+        b := self._comp_box
+        if b.length() < 4 { return false }
+        bx: Int = b[0]
+        by: Int = b[1]
+        bw: Int = b[2]
+        bh: Int = b[3]
+        return px >= bx and py >= by and px < bx + bw and py < by + bh
+    }
+
+    // The suggestions under the cursor's line (above it if there's no room).
+    define _draw_completions(self, win: window.Window, t: ui.Theme) -> void {
+        self._comp_box = []
+        n := self._comp_shown.length()
+        if n == 0 { return }
+        if not self.focused {
+            self.close_completions()
+            return
+        }
+        cw := self._char_w()
+        lh := self._line_h()
+        rows := _min(n, 10)
+        label_w := 0
+        detail_w := 0
+        for x in self._comp_shown {
+            e: List = x
+            item: CompletionItem = e[0]
+            if item.label.length() * cw > label_w { label_w = item.label.length() * cw }
+            d0 := String(item.detail.split("\n")[0])
+            if d0 != "" and t.text_w(d0) > detail_w { detail_w = t.text_w(d0) }
+        }
+        icon_w := cw + 10
+        w := icon_w + label_w + (detail_w > 0 ? 24 + detail_w : 0) + 16
+        w = _max(200, _min(w, _min(self.width - 16, 70 * cw)))
+        h := rows * lh + 4
+        at := self._comp_at
+        line_y := self.y + (self.cursor.line - self.top) * lh
+        x := self.x + self._gutter_w() + 4 + self._col_x(self._vcol(at.line, at.col)) - self.scroll_x - icon_w - 2
+        if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
+        if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
+        y := line_y + lh + 1
+        if y + h > self.y + self.height and line_y - h - 1 >= self.y { y = line_y - h - 1 }
+        win.clip(x, y, w, h)
+        win.rect(x, y, w, h, ui.mix(t.surface, t.text, 6))
+        win.rect(x, y, w, h, t.border, fill=false)
+        i := 0
+        while i < rows {
+            idx := self._comp_top + i
+            if idx >= n { break }
+            e: List = self._comp_shown[idx]
+            item: CompletionItem = e[0]
+            matched: List = e[1]
+            ry := y + 2 + i * lh
+            if idx == self._comp_sel { win.rect(x + 1, ry, w - 2, lh, self._color("selection")) }
+            icon := kind_icon(item.kind)
+            self._text(win, String(icon[0]), x + 6, ry + 1, self._color(String(icon[1])))
+            lx := x + icon_w
+            j := 0
+            while j < item.label.length() {
+                hit := matched.count(j) > 0
+                self._text(win, item.label[j], lx + j * cw, ry + 1, hit ? t.accent : t.text)
+                j = j + 1
+            }
+            if item.detail != "" {
+                dx := lx + label_w + 24
+                room := x + w - 8 - dx
+                if room > 20 { t.draw_text(win, t.fit(String(item.detail.split("\n")[0]), room), dx, ry + (lh - t.line()) / 2, ui.mix(t.text, t.surface, 45)) }
+            }
+            i = i + 1
+        }
+        if n > rows {
+            track := h - 4
+            thumb := _max(12, track * rows / n)
+            ty := y + 2 + (track - thumb) * self._comp_top / (n - rows)
+            win.rect(x + w - 5, ty, 3, thumb, ui.mix(t.surface, t.text, 30))
+        }
+        win.unclip()
+        self._comp_box = [x, y, w, h]
+        self._draw_comp_doc(win, t, x, y, w, h)
+    }
+
+    // The picked suggestion's detail and documentation, beside the list (right, else left).
+    define _draw_comp_doc(self, win: window.Window, t: ui.Theme, lx: Int, ly: Int, lw: Int, lh0: Int) -> void {
+        self._doc_box = []
+        item := self.completion()
+        if item == null { return }
+        md := ""
+        if item.detail != "" { md = "```\n" + item.detail + "\n```" }
+        if item.doc != "" { md = md + (md != "" ? "\n---\n" : "") + item.doc }
+        if md == "" { return }
+        cw := self._char_w()
+        lh := self._line_h()
+        pad := 8
+        pw := _max(240, 50 * cw)
+        right := self.x + self.width - 4 - (lx + lw + 2)
+        left := lx - 2 - (self.x + self._gutter_w())
+        x := lx + lw + 2
+        if right < pw {
+            if right >= 200 {
+                pw = right
+            } elif left >= 200 {
+                pw = _min(pw, left)
+                x = lx - 2 - pw
+            } else {
+                return
+            }
+        }
+        inner := pw - 2 * pad
+        key := md + "|" + String(inner) + "|" + String(t.line())
+        if key != self._doc_key {
+            style := CardStyle(t, fn(kind) { return self._color(String(kind)) }, self.language, cw, lh, tab_size=self.tab_size)
+            self._doc_rows = card_rows(style, "", -1, md, inner)
+            self._doc_key = key
+        }
+        content_h := 0
+        content_w := 0
+        for r in self._doc_rows {
+            row: CardRow = r
+            content_h = content_h + row.h
+            if row.w > content_w { content_w = row.w }
+        }
+        if x > lx { pw = _min(pw, content_w + 2 * pad) } else {
+            nw := _min(pw, content_w + 2 * pad)
+            x = x + pw - nw
+            pw = nw
+        }
+        ph := _min(content_h + 2 * pad, _max(lh0, 14 * lh))
+        ph = _min(ph, self.height - 8)
+        y := ly
+        if y + ph > self.y + self.height - 4 { y = _max(self.y + 4, self.y + self.height - 4 - ph) }
+        win.clip(x, y, pw, ph)
+        win.rect(x, y, pw, ph, ui.mix(t.surface, t.text, 6))
+        win.rect(x, y, pw, ph, t.border, fill=false)
+        win.clip(x + 1, y + 2, pw - 2, ph - 4)
+        ry := y + pad
+        for r in self._doc_rows {
+            row: CardRow = r
+            if ry >= y + ph { break }
+            rx := x + pad
+            if row.kind == "rule" {
+                win.rect(x + 1, ry + row.h / 2, pw - 2, 1, t.border)
+            } else {
+                for p in row.runs {
+                    run: List = p
+                    text := String(run[0])
+                    ink: Int = run[1]
+                    weight := String(run[2])
+                    mono: Bool = run[3]
+                    if mono {
+                        self._text(win, text, rx, ry + 1, ink)
+                        rx = rx + text.length() * cw
+                    } else {
+                        t.draw_text(win, text, rx, ry + 1, ink, weight=weight)
+                        rx = rx + t.text_w(text, weight)
+                    }
+                }
+            }
+            ry = ry + row.h
+        }
+        win.unclip()
+        self._doc_box = [x, y, pw, ph]
+    }
+
+    --- The rows of the picked suggestion's panel the last frame drew ([]: none) — for tests. ---
+    define completion_doc_rows(self) -> List {
+        return self._doc_box.length() > 0 ? self._doc_rows : []
+    }
+
+    // A click or the wheel on the suggestions; true if used.
+    define _comp_mouse(self, e: window.Event) -> Bool {
+        if self._comp_box.length() < 4 { return false }
+        k := e.kind
+        px := k == "wheel" ? self._mx : e.x
+        py := k == "wheel" ? self._my : e.y
+        if not self._in_comp(px, py) {
+            if k == "mouse_down" { self.close_completions() }
+            return false
+        }
+        n := self._comp_shown.length()
+        rows := _min(n, 10)
+        if k == "wheel" {
+            self._comp_top = _max(0, _min(n - rows, self._comp_top - e.dy))
+            return true
+        }
+        if k == "mouse_down" and e.button == 1 {
+            by: Int = self._comp_box[1]
+            row := (py - by - 2) / self._line_h()
+            idx := self._comp_top + row
+            if idx >= 0 and idx < n {
+                self._comp_sel = idx
+                self.accept_completion()
+            }
+            return true
+        }
+        return k == "mouse_up"
+    }
+
     ---
     The word under the mouse while Ctrl is held, when Ctrl+click does
     something (`on_ctrl_click`): [line, start, end] ([] for none).
@@ -1428,6 +1827,7 @@ struct CodeEditor : ui.Widget {
     ---
     define pointer_at(self, px: Int, py: Int) -> String {
         if self._card_box.length() > 0 and self._in_card(px, py) { return "arrow" }
+        if self._in_comp(px, py) { return "arrow" }
         if self._finding() and self.find_bar.contains(px, py) { return "arrow" }
         if px < self.x + self._gutter_w() { return "arrow" }
         lw := self.link_word()
@@ -2129,6 +2529,7 @@ struct CodeEditor : ui.Widget {
         if not self.focused { self._ctrl = false }          // (its key_up went elsewhere)
         self._draw_link(win, t)
         self._draw_card(win, t)
+        self._draw_completions(win, t)
     }
 
     define _find_color(self, kind: String, fallback: String) -> Int {
@@ -2148,6 +2549,7 @@ struct CodeEditor : ui.Widget {
 
     define handle(self, e: window.Event) -> Bool {
         k0 := e.kind
+        if (k0 == "wheel" or k0 == "mouse_down" or k0 == "mouse_up") and self._comp_mouse(e) { return true }
         if self._card_box.length() > 0 {
             if k0 == "wheel" and self._in_card(self._mx, self._my) {
                 self._card_scroll = _max(0, self._card_scroll - e.dy * 3 * self._line_h())
@@ -2178,6 +2580,7 @@ struct CodeEditor : ui.Widget {
                 self._each(fn(i) { self.insert(text) })
             } else {
                 self.insert(e.text)
+                self._comp_typed(e.text)
             }
             return true
         }
@@ -2189,7 +2592,22 @@ struct CodeEditor : ui.Widget {
             }
             self._ctrl = e.ctrl or e.meta
             if e.kind == "key_up" { return false }
-            return self._keys(e)
+            if (e.ctrl or e.meta) and k == "space" {
+                self.close_completions()
+                self.complete()
+                return true
+            }
+            if self.completing() and self._comp_key(e) { return true }
+            used := self._keys(e)
+            if self._comp_asked != null and not (k.endswith("shift") or k.endswith("alt") or k == "caps_lock") {
+                if (k == "backspace" or k == "delete") and self._comp_items.length() > 0 {
+                    self._comp_filter()
+                    if self._comp_shown.length() == 0 { self.close_completions() }
+                } else {
+                    self.close_completions()
+                }
+            }
+            return used
         }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self.on_ctrl_click != null and
            (e.ctrl or e.meta or self._ctrl) and not e.alt and e.clicks <= 1 {

@@ -73,6 +73,20 @@ app.run()
   Ctrl+clicked, the cursor moved there first (go to its definition). While
   Ctrl is held the word under the mouse is underlined and the pointer is a
   hand; elsewhere over the text it's the I-beam (ui 1.21.0 `pointer_at`).
+- **Completion** (as VS Code's suggestions): `on_complete(editor, at,
+  trigger)` asks for the word starting at `at` — when a name is being typed,
+  after one of `completion_triggers` (".": `trigger` is that character) or
+  on Ctrl+Space; answer with `show_completions(at, items)` of
+  `editor.CompletionItem(label, kind, detail, insert, start, filter)`, now
+  or later. Typing filters them (the letters in order, a name starting with
+  them first, the matched letters highlighted); Up / Down / Page Up / Down
+  or the wheel pick, Enter / Tab or a click inserts (one undo step), Escape,
+  a space or moving away closes. `completing()`, `completions()`,
+  `completion()`, `accept_completion()`, `close_completions()`;
+  `match_score` / `filter_items` do the matching.
+  `on_complete_item(editor, item)` when one is picked: answer with
+  `show_completion_doc(item, markdown)` and a panel beside the list shows
+  its `detail` (as code, in the file's colours) and that documentation.
 - `font`: a monospaced `window.Font` (default: the built-in 8x16 one);
   `set_theme(syntax.light())`; `tab_size` (4).
 

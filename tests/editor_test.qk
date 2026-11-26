@@ -825,3 +825,149 @@ define test_ctrl_click() -> void {
     app.close()
 }
 
+
+// ───── completion ─────
+define _type(ed: editor.CodeEditor, s: String) -> void {
+    for i: Int in 0..s.length() {
+        e := window.Event("text")
+        e.text = s[i]
+        ed.handle(e)
+    }
+}
+
+define _press(ed: editor.CodeEditor, name: String, ctrl: Bool = false) -> void {
+    e := window.Event("key_down")
+    e.key = name
+    e.ctrl = ctrl
+    ed.handle(e)
+}
+
+define _labels(ed: editor.CodeEditor) -> List {
+    out := []
+    for x in ed.completions() {
+        item: editor.CompletionItem = x
+        out.append(item.label)
+    }
+    return out
+}
+
+// Typing a name asks once; what's typed filters; Enter inserts the pick.
+define test_completion() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x := \n")
+    app := new_app(ed)
+    asked := []
+    ed.on_complete = fn(e, at, trigger) { asked.append(String(at) + " " + String(trigger)) }
+    ed.move_to(editor.Pos(0, 5))
+    _type(ed, "t")
+    test.assert_eq(asked, ["1:6 "])
+    items := [editor.CompletionItem("twice", kind="function", detail="(n: Int) -> Int"),
+              editor.CompletionItem("total", kind="variable"), editor.CompletionItem("text", kind="variable")]
+    test.assert_false(ed.show_completions(editor.Pos(0, 4), items))     // (not what was asked)
+    test.assert_true(ed.show_completions(editor.Pos(0, 5), items))
+    test.assert_eq(_labels(ed), ["twice", "total", "text"])
+    _type(ed, "o")
+    test.assert_eq(_labels(ed), ["total"])
+    test.assert_eq(asked.length(), 1)                                     // (filtered here, not asked again)
+    _press(ed, "backspace")
+    test.assert_eq(_labels(ed), ["twice", "total", "text"])
+    _press(ed, "down")
+    test.assert_eq(ed.completion().label, "total")
+    _press(ed, "up")
+    _press(ed, "up")                                                     // (wraps)
+    test.assert_eq(ed.completion().label, "text")
+    app.draw()
+    test.assert_eq(ed._comp_box.length(), 4)
+    _press(ed, "return")
+    test.assert_eq(ed.buffer.line(0), "x := text")
+    test.assert_false(ed.completing())
+    // Undo takes the whole word back at once.
+    ed.undo()
+    test.assert_eq(ed.buffer.line(0), "x := t")
+    // A trigger character asks at once, where it is.
+    ed.completion_triggers = ["."]
+    ed.move_to(editor.Pos(0, 6))
+    _type(ed, ".")
+    test.assert_eq(asked[asked.length() - 1], "1:8 .")
+    ed.show_completions(editor.Pos(0, 7), [editor.CompletionItem("upper", kind="method"), editor.CompletionItem("lower", kind="method")])
+    test.assert_eq(_labels(ed), ["upper", "lower"])
+    // Escape closes; a space closes.
+    _press(ed, "escape")
+    test.assert_false(ed.completing())
+    // Ctrl+Space asks for the word at the cursor.
+    _press(ed, "space", ctrl=true)
+    test.assert_eq(asked[asked.length() - 1], "1:8 ")
+    ed.show_completions(editor.Pos(0, 7), [editor.CompletionItem("upper"), editor.CompletionItem("strip")])
+    _type(ed, "s")
+    test.assert_eq(_labels(ed), ["strip"])
+    _type(ed, " ")
+    test.assert_false(ed.completing())
+    // A click on a suggestion inserts it.
+    ed.move_to(editor.Pos(0, ed.buffer.line(0).length()))
+    _type(ed, "q")
+    ed.show_completions(editor.Pos(0, ed.cursor.col - 1), [editor.CompletionItem("quirk"), editor.CompletionItem("quit")])
+    app.draw()
+    box := ed._comp_box
+    m := window.Event("mouse_down")
+    m.x = Int(box[0]) + 30
+    m.y = Int(box[1]) + 2 + ed._line_h() + ed._line_h() / 2      // the second row
+    m.button = 1
+    m.clicks = 1
+    ed.handle(m)
+    test.assert_true(ed.buffer.line(0).endswith(" quit"))
+    app.close()
+}
+
+define test_completion_matching() -> void {
+    test.assert_true(Int(editor.match_score("get_user", "gu")[0]) > 0)
+    test.assert_eq(Int(editor.match_score("get_user", "ug")[0]), 0)
+    test.assert_true(Int(editor.match_score("print", "pr")[0]) > Int(editor.match_score("parse_ret", "pr")[0]))
+    test.assert_true(Int(editor.match_score("Print", "Pr")[0]) > Int(editor.match_score("print", "Pr")[0]))
+    test.assert_eq(editor.match_score("print", "pr")[1], [0, 1])
+    items := [editor.CompletionItem("parse_ret"), editor.CompletionItem("print"), editor.CompletionItem("xyz")]
+    out := []
+    for x in editor.filter_items(items, "pr") {
+        e: List = x
+        item: editor.CompletionItem = e[0]
+        out.append(item.label)
+    }
+    test.assert_eq(out, ["print", "parse_ret"])
+}
+
+// The picked suggestion: on_complete_item asks about it; what it's told
+// shows beside the list (the detail as code, then the docs).
+define test_completion_doc() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x := \n" + "\n" * 20, language=syntax.quirk())
+    app := new_app(ed)
+    told := []
+    ed.on_complete = fn(e, at, trigger) {}
+    ed.on_complete_item = fn(e, item) {
+        it: editor.CompletionItem = item
+        told.append(it.label)
+    }
+    ed.move_to(editor.Pos(0, 5))
+    _type(ed, "t")
+    a := editor.CompletionItem("twice", kind="function")
+    b := editor.CompletionItem("total", kind="variable", detail="Int")
+    ed.show_completions(editor.Pos(0, 5), [a, b])
+    test.assert_eq(told, ["twice"])
+    app.draw()
+    test.assert_eq(ed.completion_doc_rows(), [])                 // (nothing to say yet)
+    test.assert_true(ed.show_completion_doc(a, "Double `n`."))
+    test.assert_true(a.resolved)
+    app.draw()
+    test.assert_eq(_texts(ed.completion_doc_rows()), ["Double n."])
+    _press(ed, "down")
+    test.assert_eq(told, ["twice", "total"])
+    app.draw()
+    test.assert_eq(_texts(ed.completion_doc_rows()), ["Int"])     // (its detail, as code)
+    test.assert_false(ed.show_completion_doc(a, "Again."))       // (not the pick now)
+    _press(ed, "up")
+    test.assert_eq(told, ["twice", "total", "twice"])
+    app.draw()
+    test.assert_eq(_texts(ed.completion_doc_rows()), ["Again."])
+    box := ed._doc_box
+    test.assert_true(Int(box[0]) >= Int(ed._comp_box[0]) + Int(ed._comp_box[2]))   // (right of the list)
+    app.close()
+}

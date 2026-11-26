@@ -1,0 +1,126 @@
+// editor: completion items and how the typed text picks them (as VS Code's
+// suggestions: the letters typed, in order, anywhere in the name; a name
+// that starts with them first).
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+
+---
+One suggestion. `label` is what's listed (and inserted, unless `insert`
+says otherwise); `kind` what it is ("function", "method", "variable",
+"class", "module", "property", "field", "keyword", "constant", "snippet",
+"text"...); `detail` shown dimmed after it (a type, a signature); `start`
+the column the insertion replaces from (-1: where the word being typed
+starts); `filter` what the typed text is matched against ("": the label).
+`doc` is its documentation (markdown, shown beside the list with `detail`
+when it's picked); `data` whatever the host keeps with it (a language
+server's item, to ask about it); `resolved` true once the host has said
+all it will (`show_completion_doc`).
+---
+struct CompletionItem {
+    label: String
+    kind: String
+    detail: String
+    insert: String
+    start: Int
+    filter: String
+    doc: String
+    data: Any
+    resolved: Bool
+
+    define __init(self, label: String, kind: String = "text", detail: String = "", insert: String = "", start: Int = -1, filter: String = "", doc: String = "", data: Any = null) -> void {
+        self.label = label
+        self.kind = kind
+        self.detail = detail
+        self.insert = insert != "" ? insert : label
+        self.start = start
+        self.filter = filter != "" ? filter : label
+        self.doc = doc
+        self.data = data
+        self.resolved = false
+    }
+
+    define __str(self) -> String {
+        return self.label
+    }
+}
+
+---
+How well `name` matches what was typed (`typed`), and which of its
+characters matched: [score, [indexes]] — score 0 when it doesn't (the
+letters of `typed` must all be in `name`, in order, ignoring case). A name
+that starts with it scores highest (the same case higher still), then one
+whose words start with its letters (`get_user` for "gu").
+---
+define match_score(name: String, typed: String) -> List {
+    if typed == "" { return [1, []] }
+    n := name.lower()
+    t := typed.lower()
+    if n.startswith(t) {
+        idx := []
+        for i: Int in 0..t.length() { idx.append(i) }
+        return [name.startswith(typed) ? 100 : 90, idx]
+    }
+    // In order, preferring the starts of words (after _ or a capital).
+    idx := []
+    j := 0
+    starts := 0
+    i := 0
+    while i < n.length() and j < t.length() {
+        if n[i] == t[j] {
+            if i == 0 or name[i - 1] == "_" or (name[i] >= "A" and name[i] <= "Z") { starts = starts + 1 }
+            idx.append(i)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if j < t.length() { return [0, []] }
+    return [10 + starts * 5 - idx.length() + (t.length() * 10 / (n.length() + 1)), idx]
+}
+
+---
+The items that match `typed`, best first (equal ones in the order given):
+[item, [matched indexes]] pairs.
+---
+define filter_items(items: List, typed: String) -> List {
+    scored := []
+    i := 0
+    for x in items {
+        item: CompletionItem = x
+        m := match_score(item.filter, typed)
+        s: Int = m[0]
+        if s > 0 { scored.append([s, i, item, m[1]]) }
+        i = i + 1
+    }
+    scored.sort(fn(a, b) {
+        x: List = a
+        y: List = b
+        sa: Int = x[0]
+        sb: Int = y[0]
+        if sa != sb { return sb - sa }
+        ia: Int = x[1]
+        ib: Int = y[1]
+        return ia - ib
+    })
+    out := []
+    for x in scored {
+        e: List = x
+        out.append([e[2], e[3]])
+    }
+    return out
+}
+
+---
+The letter shown before a suggestion of `kind`, and the syntax colour it
+takes (a `syntax.Theme` kind).
+---
+define kind_icon(kind: String) -> List {
+    if kind == "function" or kind == "method" or kind == "constructor" { return ["f", "function"] }
+    if kind == "class" or kind == "struct" or kind == "interface" or kind == "enum" or kind == "type" { return ["C", "type"] }
+    if kind == "module" or kind == "file" or kind == "folder" { return ["M", "type"] }
+    if kind == "property" or kind == "field" { return ["p", "plain"] }
+    if kind == "variable" or kind == "value" or kind == "reference" { return ["v", "plain"] }
+    if kind == "constant" or kind == "enum_member" { return ["c", "constant"] }
+    if kind == "keyword" or kind == "operator" { return ["k", "keyword"] }
+    if kind == "snippet" { return ["s", "string"] }
+    return ["t", "comment"]
+}
