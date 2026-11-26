@@ -491,7 +491,10 @@ Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z; Ctrl+S runs `on_save`. Mouse: click,
 Shift+click, drag, double-click a word, triple-click a line; the wheel
 scrolls (Shift: sideways).
   `on_change(editor)` after each edit, `on_cursor(editor)` when the cursor
-  moves, `on_save(editor)` on Ctrl+S.
+  moves, `on_save(editor)` on Ctrl+S, `on_hover(editor, at)` when the mouse
+  comes onto a word (`at`: the Pos where it starts) - say what it is with 
+  `show_hover(at, text)`, now or later: the text is its tooltip (under a mark's
+  message).
 ---
 struct CodeEditor : ui.Widget {
     buffer: TextBuffer
@@ -508,6 +511,7 @@ struct CodeEditor : ui.Widget {
     on_change: Callable
     on_cursor: Callable
     on_save: Callable
+    on_hover: Callable
     saved_version: Int
     _goal_col: Int
     _dragging: Bool
@@ -525,6 +529,8 @@ struct CodeEditor : ui.Widget {
     _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
     _line_count: Int         // lines before the last edit (marks below it move with it)
     _theme: ui.Theme
+    _hover_at: Pos
+    _hover_text: String
 
     define __init(self, text: String = "", language: syntax.Language = null) -> void {
         super().__init()
@@ -542,6 +548,9 @@ struct CodeEditor : ui.Widget {
         self.on_change = null
         self.on_cursor = null
         self.on_save = null
+        self.on_hover = null
+        self._hover_at = null
+        self._hover_text = ""
         self.saved_version = 0
         self._goal_col = -1
         self._dragging = false
@@ -932,6 +941,8 @@ struct CodeEditor : ui.Widget {
         if d >= 0 { self.highlighter.changed(d) }
         if self.search_text != "" { self._find_all() }
         self._shift_marks(d)
+        self._hover_at = null
+        self._hover_text = ""
         self._goal_col = -1
         self._scroll_to_cursor()
         if self.on_change != null { self.on_change(self) }
@@ -1252,12 +1263,58 @@ struct CodeEditor : ui.Widget {
         self._line_count = self.buffer.line_count()
     }
 
-    --- The message of the mark under the mouse (the ui shows it as a tooltip). ---
+    ---
+    The message of the mark under the mouse, and what `show_hover` said
+    about the word there (the ui shows it as a tooltip). The mouse on a new
+    word calls `on_hover`.
+    ---
     define tooltip_at(self, px: Int, py: Int) -> String {
-        if self.marks.length() == 0 or (self._finding() and self.find_bar.contains(px, py)) { return self.tooltip }
+        if self._finding() and self.find_bar.contains(px, py) { return self.tooltip }
         if px < self.x + self._gutter_w() { return self.tooltip }
-        m := self.mark_at(self.pos_at(px, py))
-        return m != null ? m.message : self.tooltip
+        self._hover_over(self.word_at(px, py))
+        tips := []
+        if self.marks.length() > 0 {
+            m := self.mark_at(self.pos_at(px, py))
+            if m != null { tips.append(m.message) }
+        }
+        if self._hover_text != "" { tips.append(self._hover_text) }
+        return tips.length() > 0 ? "\n\n".join(tips) : self.tooltip
+    }
+
+    --- Where the word under the point (px, py) starts (null: not on a word). ---
+    define word_at(self, px: Int, py: Int) -> Pos {
+        if px < self.x + self._gutter_w() or py < self.y { return null }
+        line := self.top + (py - self.y) / self._line_h()
+        if line >= self.buffer.line_count() { return null }
+        x := px - self.x - self._gutter_w() - 4 + self.scroll_x
+        if x < 0 { return null }
+        text := self.buffer.line(line)
+        col := self._col_at_vcol(line, Int(Double(x) / self._char_wf()))
+        if col >= text.length() or not _is_word(text[col]) { return null }
+        while col > 0 and _is_word(text[col - 1]) { col = col - 1 }
+        return Pos(line, col)
+    }
+
+    ---
+    Say what the word starting at `at` is (`on_hover` asked): its tooltip.
+    False (and nothing shown) when the mouse has left it since, or the text
+    changed.
+    ---
+    define show_hover(self, at: Pos, text: String) -> Bool {
+        h := self._hover_at
+        if h == null or at == null or h.line != at.line or h.col != at.col { return false }
+        self._hover_text = text
+        return true
+    }
+
+    // The mouse is on the word starting at `w` (null: none): a new one is asked about.
+    define _hover_over(self, w: Pos) -> void {
+        h := self._hover_at
+        if w == null and h == null { return }
+        if w != null and h != null and w.line == h.line and w.col == h.col { return }
+        self._hover_at = w
+        self._hover_text = ""
+        if w != null and self.on_hover != null { self.on_hover(self, w) }
     }
 
     --- The mark under text position `p` (null: none). ---

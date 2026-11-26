@@ -630,3 +630,44 @@ define test_columns_follow_fractional_char_widths() -> void {
     test.assert_true(gap >= -1 and gap <= 1, "caret " + String(ed._col_x(40)) + " text " + String(text_w))
     w.close()
 }
+
+// The mouse on a word asks about it once (on_hover); what show_hover says
+// is its tooltip, under a mark's message; an edit forgets it.
+define test_hover() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x := twice(nope)\n")
+    app := new_app(ed)
+    app.draw()
+    asked := []
+    ed.on_hover = fn(e, at) { asked.append(String(at)) }
+    cw := ed._char_w()
+    lh := ed._line_h()
+    x0 := ed.x + ed._gutter_w() + 4
+    y := ed.y + lh / 2
+    at := fn(col) { return x0 + col * cw + cw / 2 }       // the middle of a column
+    test.assert_eq(ed.tooltip_at(at(6), y), "")             // "twice": asked, nothing known yet
+    test.assert_eq(asked, ["1:6"])
+    ed.tooltip_at(at(9), y)                                  // the same word: not asked again
+    test.assert_eq(asked, ["1:6"])
+    test.assert_true(ed.word_at(at(1), y) == null)           // a space
+    test.assert_true(ed.word_at(at(16), y) == null)          // past the end of the line
+    test.assert_true(ed.word_at(ed.x + 2, y) == null)        // the gutter
+    test.assert_false(ed.show_hover(editor.Pos(0, 0), "x"))  // not the word under the mouse
+    test.assert_true(ed.show_hover(editor.Pos(0, 5), "def twice(n)"))
+    test.assert_eq(ed.tooltip_at(at(7), y), "def twice(n)")
+    // With a mark there: its message first.
+    ed.set_marks([editor.Mark(0, 5, "twice is slow")])
+    test.assert_eq(ed.tooltip_at(at(7), y), "twice is slow\n\ndef twice(n)")
+    ed.set_marks([])
+    // Another word: asked; then back: asked again (only one word is known).
+    ed.tooltip_at(at(12), y)
+    test.assert_eq(asked, ["1:6", "1:12"])
+    ed.tooltip_at(at(6), y)
+    test.assert_eq(asked, ["1:6", "1:12", "1:6"])
+    // An edit forgets what was said.
+    ed.show_hover(editor.Pos(0, 5), "def twice(n)")
+    ed.insert("y")
+    test.assert_eq(ed.tooltip_at(at(7), y), "")
+    test.assert_eq(asked.length(), 4)
+    app.close()
+}

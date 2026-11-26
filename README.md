@@ -57,6 +57,12 @@ app.run()
   (red errors, yellow warnings, blue info), the message as the tooltip;
   `next_mark(backward)` goes to the next one (F8), `mark_at(pos)`. Lines
   added or taken out above a mark move it.
+- **Hover**: `on_hover(editor, at)` is called when the mouse comes onto a
+  word (`at`: the `Pos` where it starts; once per word); answer with
+  `show_hover(at, text)`, now or later, and the text is the word's tooltip
+  (under a mark's message; false if the mouse has left the word). A late
+  answer needs `app.refresh_tip()` (ui 1.20.0) to show. An edit forgets it.
+  `word_at(px, py)`: where the word under a point starts.
 - `font`: a monospaced `window.Font` (default: the built-in 8x16 one);
   `set_theme(syntax.light())`; `tab_size` (4).
 
