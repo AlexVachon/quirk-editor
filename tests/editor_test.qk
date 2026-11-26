@@ -459,15 +459,16 @@ define test_marks_draw_and_tooltip() -> void {
         i = i + 1
     }
     test.assert_true(red > cw)
-    // The mouse over it: its message is the tooltip (the App shows it after its delay).
-    test.assert_eq(ed.tooltip_at(x0 + cw, ed.y + lh / 2), "undefined variable 'nope'")
-    test.assert_eq(ed.tooltip_at(ed.x + ed._gutter_w() + 4, ed.y + lh / 2), "")
-    app.tooltip_delay = 0
-    e := window.Event("mouse_move")
-    e.x = x0 + cw
-    e.y = ed.y + lh / 2
-    app.dispatch(e)
-    test.assert_eq(app._tip_text, "undefined variable 'nope'")
+    // The mouse resting on it: the hover card says its message, a square of its colour in front.
+    ed.hover_delay = 0
+    _over(app, ed, 0, 6)
+    app.draw()
+    rows := ed.hover_rows()
+    test.assert_eq(rows.length(), 1)
+    row: editor.CardRow = rows[0]
+    test.assert_eq(row.text(), "undefined variable 'nope'")
+    test.assert_true(row.icon >= 0)
+    test.assert_eq(ed.tooltip_at(x0 + cw, ed.y + lh / 2), "")          // (no text tooltip)
     app.close()
 }
 
@@ -631,43 +632,196 @@ define test_columns_follow_fractional_char_widths() -> void {
     w.close()
 }
 
+// The mouse at (line, col) of the editor (the middle of that character).
+define _over(app: ui.App, ed: editor.CodeEditor, line: Int, col: Int) -> void {
+    e := window.Event("mouse_move")
+    e.x = ed.x + ed._gutter_w() + 4 + col * ed._char_w() + ed._char_w() / 2
+    e.y = ed.y + (line - ed.top) * ed._line_h() + ed._line_h() / 2
+    app.dispatch(e)
+}
+
+define _texts(rows: List) -> List {
+    out := []
+    for r in rows {
+        row: editor.CardRow = r
+        out.append(row.kind == "text" or row.kind == "code" ? row.text() : row.kind)
+    }
+    return out
+}
+
 // The mouse on a word asks about it once (on_hover); what show_hover says
-// is its tooltip, under a mark's message; an edit forgets it.
+// (markdown) is the hover card once the mouse has rested; an edit forgets it.
 define test_hover() -> void {
     if not window.available() { return }
-    ed := editor.CodeEditor("x := twice(nope)\n")
+    ed := editor.CodeEditor("x := twice(nope)\n\n\n\n\n\n", language=syntax.quirk())
     app := new_app(ed)
     app.draw()
     asked := []
     ed.on_hover = fn(e, at) { asked.append(String(at)) }
+    _over(app, ed, 0, 6)                                     // "twice"
+    test.assert_eq(asked, ["1:6"])
+    _over(app, ed, 0, 8)                                     // the same word: not asked again
+    test.assert_eq(asked, ["1:6"])
     cw := ed._char_w()
-    lh := ed._line_h()
+    y := ed.y + ed._line_h() / 2
     x0 := ed.x + ed._gutter_w() + 4
-    y := ed.y + lh / 2
-    at := fn(col) { return x0 + col * cw + cw / 2 }       // the middle of a column
-    test.assert_eq(ed.tooltip_at(at(6), y), "")             // "twice": asked, nothing known yet
-    test.assert_eq(asked, ["1:6"])
-    ed.tooltip_at(at(9), y)                                  // the same word: not asked again
-    test.assert_eq(asked, ["1:6"])
-    test.assert_true(ed.word_at(at(1), y) == null)           // a space
-    test.assert_true(ed.word_at(at(16), y) == null)          // past the end of the line
-    test.assert_true(ed.word_at(ed.x + 2, y) == null)        // the gutter
-    test.assert_false(ed.show_hover(editor.Pos(0, 0), "x"))  // not the word under the mouse
-    test.assert_true(ed.show_hover(editor.Pos(0, 5), "def twice(n)"))
-    test.assert_eq(ed.tooltip_at(at(7), y), "def twice(n)")
-    // With a mark there: its message first.
-    ed.set_marks([editor.Mark(0, 5, "twice is slow")])
-    test.assert_eq(ed.tooltip_at(at(7), y), "twice is slow\n\ndef twice(n)")
-    ed.set_marks([])
-    // Another word: asked; then back: asked again (only one word is known).
-    ed.tooltip_at(at(12), y)
+    test.assert_true(ed.word_at(x0 + cw + 2, y) == null)          // a space
+    test.assert_true(ed.word_at(x0 + 16 * cw + 2, y) == null)     // past the end of the line
+    test.assert_true(ed.word_at(ed.x + 2, y) == null)             // the gutter
+    test.assert_false(ed.show_hover(editor.Pos(0, 0), "x"))       // not the word under the mouse
+    test.assert_true(ed.show_hover(editor.Pos(0, 5), "```quirk\ndefine twice(n: Int) -> Int\n```\n---\nDouble `n`."))
+    // Not before the delay.
+    test.assert_true(ed.hover_wait() > 0)
+    app.draw()
+    test.assert_eq(ed.hover_rows(), [])
+    ed.hover_delay = 0
+    app.draw()
+    rows := ed.hover_rows()
+    test.assert_eq(_texts(rows), ["define twice(n: Int) -> Int", "rule", "Double n."])
+    code: editor.CardRow = rows[0]
+    test.assert_true(code.runs.length() > 3)                       // coloured: keyword, name, types...
+    first: List = code.runs[0]
+    test.assert_eq(String(first[0]), "define")
+    test.assert_eq(first[1], ed._color("keyword"))
+    doc: editor.CardRow = rows[2]
+    n_run: List = doc.runs[1]
+    test.assert_eq(String(n_run[0]), "n")
+    test.assert_eq(n_run[1], ed._color("string"))                  // (inline code)
+    // Below the line (no room above the first one), over the text.
+    box := ed._card_box
+    test.assert_true(Int(box[1]) > ed.y + ed._line_h())
+    // A key closes it until the mouse is on something else.
+    k := window.Event("key_down")
+    k.key = "right"
+    ed.handle(k)
+    app.draw()
+    test.assert_eq(ed.hover_rows(), [])
+    _over(app, ed, 0, 12)                                    // "nope": asked
     test.assert_eq(asked, ["1:6", "1:12"])
-    ed.tooltip_at(at(6), y)
+    _over(app, ed, 0, 6)                                     // back: asked again, the card shows again once answered
     test.assert_eq(asked, ["1:6", "1:12", "1:6"])
+    ed.show_hover(editor.Pos(0, 5), "twice")
+    app.draw()
+    test.assert_eq(_texts(ed.hover_rows()), ["twice"])
     // An edit forgets what was said.
-    ed.show_hover(editor.Pos(0, 5), "def twice(n)")
     ed.insert("y")
-    test.assert_eq(ed.tooltip_at(at(7), y), "")
-    test.assert_eq(asked.length(), 4)
+    app.draw()
+    test.assert_eq(ed.hover_rows(), [])
     app.close()
 }
+
+// A long answer: the card scrolls with the wheel over it (not the text).
+define test_hover_scrolls() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("twice\n" + "\n" * 40)
+    app := new_app(ed)
+    app.draw()
+    ed.hover_delay = 0
+    _over(app, ed, 0, 2)
+    long := ""
+    for i: Int in 0..60 { long = long + "line " + String(i) + "\n" }
+    ed.show_hover(editor.Pos(0, 0), long)
+    app.draw()
+    box := ed._card_box
+    test.assert_eq(box.length(), 4)
+    test.assert_true(Int(box[3]) < ed.height)                     // (a part of it shows)
+    // The wheel with the mouse on the card scrolls it.
+    e := window.Event("mouse_move")
+    e.x = Int(box[0]) + 20
+    e.y = Int(box[1]) + 20
+    app.dispatch(e)
+    w := window.Event("wheel")
+    w.dy = -1
+    w.x = e.x
+    w.y = e.y
+    test.assert_true(ed.handle(w))
+    test.assert_true(ed._card_scroll > 0)
+    test.assert_eq(ed.top, 0)                                       // (the text didn't move)
+    app.draw()
+    test.assert_true(ed.hover_rows().length() > 0)                  // still open
+    // Away from the card: the wheel scrolls the text and closes it.
+    _over(app, ed, 20, 0)
+    ed.handle(w)
+    test.assert_true(ed.top > 0)
+    app.draw()
+    test.assert_eq(ed.hover_rows(), [])
+    app.close()
+}
+
+// Markdown: code blocks, rules, inline code / bold / links, escapes.
+define test_hover_markdown() -> void {
+    blocks := editor.markdown_blocks("```python\ndef f(x)\n```\n---\nOne `x`\nTwo\n\nThree")
+    test.assert_eq(blocks, [["code", "python", ["def f(x)"]], ["rule", "", []], ["text", "", ["One `x`", "Two"]], ["text", "", ["Three"]]])
+    test.assert_eq(editor.inline_pieces("Use `f(x)` **now**, see [docs](http://x) with\\_care"),
+                   [["Use ", "text"], ["f(x)", "code"], [" ", "text"], ["now", "bold"], [", see ", "text"], ["docs", "link"], [" with_care", "text"]])
+    test.assert_eq(editor.inline_pieces("&nbsp;&nbsp;n: an int"), [["  n: an int", "text"]])
+    test.assert_eq(editor.inline_pieces("## Title"), [["Title", "bold"]])
+}
+
+// Ctrl+click on a word: on_ctrl_click with the place (the cursor there);
+// while Ctrl is held the word under the mouse is underlined.
+define test_ctrl_click() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("x := twice(nope)\n")
+    app := new_app(ed)
+    app.draw()
+    clicked := []
+    ed.on_ctrl_click = fn(e, at) { clicked.append(String(at)) }
+    key := fn(kind, name) {
+        k := window.Event(kind)
+        k.key = name
+        ed.handle(k)
+    }
+    click := fn(col) {
+        m := window.Event("mouse_down")
+        m.x = ed.x + ed._gutter_w() + 4 + col * ed._char_w() + 2       // (the left of the character: the caret before it)
+        m.y = ed.y + ed._line_h() / 2
+        m.button = 1
+        m.clicks = 1
+        ed.handle(m)
+        u := window.Event("mouse_up")
+        u.x = m.x
+        u.y = m.y
+        u.button = 1
+        ed.handle(u)
+    }
+    _over(app, ed, 0, 7)                                         // on "twice"
+    test.assert_eq(ed.link_word(), [])                           // (no Ctrl)
+    key("key_down", "left_ctrl")
+    test.assert_eq(ed.link_word(), [0, 5, 10])
+    px := ed.x + ed._gutter_w() + 4 + 7 * ed._char_w() + 2
+    py := ed.y + ed._line_h() / 2
+    test.assert_eq(ed.pointer_at(px, py), "hand")                   // (the pointer: a link)
+    test.assert_eq(ed.pointer_at(px + 6 * ed._char_w(), py), "text")
+    test.assert_eq(ed.pointer_at(ed.x + 2, py), "arrow")             // the gutter
+    app.draw()
+    click(7)
+    test.assert_eq(clicked, ["1:8"])
+    test.assert_eq(String(ed.cursor), "1:8")
+    click(1)                                                     // a space: just a click
+    test.assert_eq(clicked, ["1:8"])
+    key("key_up", "left_ctrl")
+    test.assert_eq(ed.link_word(), [])
+    click(12)                                                    // no Ctrl: a click
+    test.assert_eq(clicked, ["1:8"])
+    test.assert_eq(String(ed.cursor), "1:13")
+    // Through the App: Ctrl pressed with the mouse still on a word, the pointer is a hand.
+    _over(app, ed, 0, 7)
+    down := window.Event("key_down")
+    down.key = "left_ctrl"
+    app.dispatch(down)
+    test.assert_eq(app.win.pointer(), "hand")
+    up2 := window.Event("key_up")
+    up2.key = "left_ctrl"
+    app.dispatch(up2)
+    test.assert_eq(app.win.pointer(), "text")
+    // Ctrl's release went to another widget: forgotten once it isn't focused.
+    key("key_down", "right_ctrl")
+    ed.focused = false
+    app.draw()
+    ed.focused = true
+    click(12)
+    test.assert_eq(clicked, ["1:8"])
+    app.close()
+}
+

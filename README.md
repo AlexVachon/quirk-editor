@@ -57,12 +57,22 @@ app.run()
   (red errors, yellow warnings, blue info), the message as the tooltip;
   `next_mark(backward)` goes to the next one (F8), `mark_at(pos)`. Lines
   added or taken out above a mark move it.
-- **Hover**: `on_hover(editor, at)` is called when the mouse comes onto a
-  word (`at`: the `Pos` where it starts; once per word); answer with
-  `show_hover(at, text)`, now or later, and the text is the word's tooltip
-  (under a mark's message; false if the mouse has left the word). A late
-  answer needs `app.refresh_tip()` (ui 1.20.0) to show. An edit forgets it.
-  `word_at(px, py)`: where the word under a point starts.
+- **Hover card** (as VS Code's): `on_hover(editor, at)` is called when the
+  mouse comes onto a word (`at`: the `Pos` where it starts; once per word);
+  answer with `show_hover(at, markdown)`, now or later (false if the mouse
+  has left the word). Once the mouse has rested `hover_delay` ms (500) on
+  the word, or on a mark, a card shows over the text: the mark's message
+  (a square of its colour in front), then the markdown — code blocks in
+  the file's colours and font, `---` a rule, the docs wrapped with `code`,
+  **bold** and links. The wheel over it scrolls it; the mouse can move onto
+  it; a key, a click elsewhere, the wheel outside it or another word close
+  it; an edit forgets what was said. `hover_wait()` (ms until it shows),
+  `hide_hover()`, `word_at(px, py)`; `markdown_blocks` / `inline_pieces` /
+  `card_rows` lay it out.
+- **Ctrl+click** (Cmd on macOS): `on_ctrl_click(editor, at)` when a word is
+  Ctrl+clicked, the cursor moved there first (go to its definition). While
+  Ctrl is held the word under the mouse is underlined and the pointer is a
+  hand; elsewhere over the text it's the I-beam (ui 1.21.0 `pointer_at`).
 - `font`: a monospaced `window.Font` (default: the built-in 8x16 one);
   `set_theme(syntax.light())`; `tab_size` (4).
 

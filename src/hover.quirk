@@ -1,0 +1,368 @@
+// editor: the hover card's content — a problem's message and a language
+// server's markdown, laid out in rows the editor draws over its text (as
+// VS Code does): code blocks in the file's colours, a rule, the docs with
+// `code`, **bold** and links, wrapped to the card's width.
+use ui
+use syntax
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+
+---
+One row of the card. `kind`: "text" (the docs), "code" (a code block,
+monospaced), "rule" (a line across), "gap" (space between blocks). `runs`:
+[text, color, weight, mono] pieces drawn one after the other; `icon` a
+colour for a square in front (a problem's level; -1: none); `w`, `h` its
+size in pixels.
+---
+struct CardRow {
+    kind: String
+    runs: List
+    icon: Int
+    w: Int
+    h: Int
+
+    define __init(self, kind: String, h: Int) -> void {
+        self.kind = kind
+        self.runs = []
+        self.icon = -1
+        self.w = 0
+        self.h = h
+    }
+
+    define text(self) -> String {
+        out := ""
+        for r in self.runs {
+            run: List = r
+            out = out + String(run[0])
+        }
+        return out
+    }
+}
+
+---
+Markdown's blocks: ["code", language, lines], ["text", "", lines] (each
+line kept: docstrings are laid out by line), ["rule", "", []].
+---
+define markdown_blocks(md: String) -> List {
+    out := []
+    lines := md.replace("\r\n", "\n").split("\n")
+    para := []
+    i := 0
+    while i < lines.length() {
+        l := String(lines[i]).rstrip()
+        t := l.trim()
+        if t.startswith("```") {
+            _flush(para, out)
+            para = []
+            lang := t.substring(3, t.length()).trim()
+            code := []
+            i = i + 1
+            while i < lines.length() and not String(lines[i]).trim().startswith("```") {
+                code.append(String(lines[i]).rstrip())
+                i = i + 1
+            }
+            while code.length() > 0 and String(code[code.length() - 1]).trim() == "" { code.pop() }
+            if code.length() > 0 { out.append(["code", lang, code]) }
+            i = i + 1
+            continue
+        }
+        if t == "---" or t == "***" or t == "___" {
+            _flush(para, out)
+            para = []
+            out.append(["rule", "", []])
+        } elif t == "" {
+            _flush(para, out)
+            para = []
+        } else {
+            para.append(l)
+        }
+        i = i + 1
+    }
+    _flush(para, out)
+    return out
+}
+
+define _flush(para: List, out: List) -> void {
+    if para.length() > 0 { out.append(["text", "", para]) }
+}
+
+---
+A line of markdown text as styled pieces [text, style]: style "text",
+"code" (`x`), "bold" (**x**, a heading), "link" ([x](url)); `\_` is `_`,
+`&nbsp;` a space; a list's `- ` a bullet.
+---
+define inline_pieces(line: String) -> List {
+    s := line.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    out := []
+    t := s.trim()
+    if t.startswith("#") {
+        while t.startswith("#") { t = t.substring(1, t.length()) }
+        out.append([_unescape(t.trim()), "bold"])
+        return out
+    }
+    lead := s.substring(0, s.length() - s.lstrip().length())
+    rest := s.lstrip()
+    if rest.startswith("- ") or rest.startswith("* ") {
+        s = lead + "• " + rest.substring(2, rest.length())
+    }
+    cur := ""
+    i := 0
+    n := s.length()
+    while i < n {
+        c := s[i]
+        if c == "\\" and i + 1 < n {
+            cur = cur + s[i + 1]
+            i = i + 2
+            continue
+        }
+        if c == "`" {
+            j := s.find("`", i + 1)
+            if j > i {
+                _piece(cur, "text", out)
+                cur = ""
+                _piece(s.substring(i + 1, j), "code", out)
+                i = j + 1
+                continue
+            }
+        }
+        if c == "*" and i + 1 < n and s[i + 1] == "*" {
+            j := s.find("**", i + 2)
+            if j > i {
+                _piece(cur, "text", out)
+                cur = ""
+                _piece(_unescape(s.substring(i + 2, j)), "bold", out)
+                i = j + 2
+                continue
+            }
+        }
+        if c == "[" {
+            j := s.find("](", i + 1)
+            k := j > i ? s.find(")", j + 2) : -1
+            if j > i and k > j {
+                _piece(cur, "text", out)
+                cur = ""
+                _piece(_unescape(s.substring(i + 1, j)), "link", out)
+                i = k + 1
+                continue
+            }
+        }
+        cur = cur + c
+        i = i + 1
+    }
+    _piece(cur, "text", out)
+    return out
+}
+
+define _piece(text: String, style: String, out: List) -> void {
+    if text != "" { out.append([text, style]) }
+}
+
+define _unescape(s: String) -> String {
+    if not s.contains("\\") { return s }
+    out := ""
+    i := 0
+    while i < s.length() {
+        if s[i] == "\\" and i + 1 < s.length() {
+            out = out + s[i + 1]
+            i = i + 2
+        } else {
+            out = out + s[i]
+            i = i + 1
+        }
+    }
+    return out
+}
+
+---
+Lays a card out at `width` pixels: what `CardStyle` says about colours and
+fonts, the rows of a problem (`mark_message`, `mark_color`; "" for none)
+then of the markdown.
+---
+struct CardStyle {
+    theme: ui.Theme
+    color: Callable          // fn(kind) -> Int: the editor's syntax colours
+    language: syntax.Language
+    mono_w: Int              // a monospaced character's width
+    mono_h: Int              // a code line's height
+    tab_size: Int
+
+    define __init(self, theme: ui.Theme, color: Callable, language: syntax.Language, mono_w: Int, mono_h: Int, tab_size: Int = 4) -> void {
+        self.theme = theme
+        self.color = color
+        self.language = language
+        self.mono_w = mono_w
+        self.mono_h = mono_h
+        self.tab_size = tab_size
+    }
+
+    define ink(self, kind: String) -> Int {
+        return self.color(kind)
+    }
+
+    define text_h(self) -> Int {
+        return self.theme.line() + 3
+    }
+
+    define piece_w(self, text: String, weight: String, mono: Bool) -> Int {
+        return mono ? text.length() * self.mono_w : self.theme.text_w(text, weight)
+    }
+}
+
+define card_rows(style: CardStyle, mark_message: String, mark_color: Int, markdown: String, width: Int) -> List {
+    rows := []
+    if mark_message != "" {
+        first := true
+        for l in mark_message.split("\n") {
+            for r in _wrap_pieces(style, [[String(l), "text"]], width - (first ? 14 : 0)) {
+                row: CardRow = r
+                if first { row.icon = mark_color }
+                first = false
+                rows.append(row)
+            }
+        }
+    }
+    blocks := markdown_blocks(markdown)
+    if rows.length() > 0 and blocks.length() > 0 {
+        b0: List = blocks[0]
+        if String(b0[0]) != "rule" { rows.append(CardRow("rule", 9)) }
+    }
+    prev := rows.length() > 0 ? "rule" : ""
+    for b in blocks {
+        block: List = b
+        kind := String(block[0])
+        if kind == "rule" {
+            if prev != "" and prev != "rule" { rows.append(CardRow("rule", 9)) }
+            prev = "rule"
+            continue
+        }
+        if prev != "" and prev != "rule" { rows.append(CardRow("gap", 6)) }
+        lines: List = block[2]
+        if kind == "code" {
+            rows.append_all(_code_rows(style, String(block[1]), lines, width))
+        } else {
+            for l in lines {
+                rows.append_all(_wrap_pieces(style, inline_pieces(String(l)), width))
+            }
+        }
+        prev = kind
+    }
+    while rows.length() > 0 {
+        last: CardRow = rows[rows.length() - 1]
+        if last.kind != "rule" and last.kind != "gap" { break }
+        rows.pop()
+    }
+    return rows
+}
+
+// A code block's rows: each line in the colours of its language (the
+// file's when the block names none or the same), cut to fit.
+define _code_rows(style: CardStyle, lang: String, lines: List, width: Int) -> List {
+    language := style.language
+    if lang != "" and lang.lower() != language.name.lower() { language = syntax.plain() }
+    hl := syntax.Highlighter(language)
+    text_ink := style.ink("text")
+    per_row := width / style.mono_w
+    if per_row < 8 { per_row = 8 }
+    out := []
+    i := 0
+    while i < lines.length() {
+        line := String(lines[i]).replace("\t", " " * style.tab_size)
+        colors := []
+        for c in 0..line.length() { colors.append(text_ink) }
+        for tk in hl.tokens(lines, i) {
+            tok: syntax.Token = tk
+            ink := style.ink(tok.kind)
+            j := tok.start
+            while j < tok.end and j < colors.length() {
+                colors[j] = ink
+                j = j + 1
+            }
+        }
+        start := 0
+        while start == 0 or start < line.length() {
+            end := start + per_row
+            if end > line.length() { end = line.length() }
+            row := CardRow("code", style.mono_h)
+            a := start
+            while a < end {
+                b := a
+                while b < end and colors[b] == colors[a] { b = b + 1 }
+                row.runs.append([line.substring(a, b), colors[a], "", true])
+                a = b
+            }
+            row.w = (end - start) * style.mono_w
+            out.append(row)
+            if end >= line.length() { break }
+            start = end
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Styled pieces in rows of at most `width` pixels, cut at spaces (a word
+// longer than a row: at a character).
+define _wrap_pieces(style: CardStyle, pieces: List, width: Int) -> List {
+    t := style.theme
+    words := []                                   // [text, style] each a word or the spaces after it
+    for p in pieces {
+        piece: List = p
+        text := String(piece[0])
+        kind := String(piece[1])
+        if t.font == null { text = text.replace("•", "-") }      // (the built-in font has no bullet)
+        cur := ""
+        for i: Int in 0..text.length() {
+            c := text[i]
+            if c == " " and cur != "" and cur[cur.length() - 1] != " " {
+                words.append([cur, kind])
+                cur = ""
+            }
+            cur = cur + c
+        }
+        if cur != "" { words.append([cur, kind]) }
+    }
+    out := []
+    row := CardRow("text", style.text_h())
+    for w in words {
+        word: List = w
+        text := String(word[0])
+        kind := String(word[1])
+        weight := kind == "bold" ? "bold" : ""
+        ink := kind == "code" ? style.ink("string") : (kind == "link" ? t.accent : t.text)
+        ww := style.piece_w(text, weight, false)
+        if row.w + ww > width and row.runs.length() > 0 {
+            out.append(row)
+            row = CardRow("text", style.text_h())
+            text = text.lstrip()
+            if text == "" { continue }
+            ww = style.piece_w(text, weight, false)
+        }
+        while ww > width and text.length() > 1 {
+            n := text.length() - 1
+            while n > 1 and style.piece_w(text.substring(0, n), weight, false) > width - row.w { n = n - 1 }
+            row.runs.append([text.substring(0, n), ink, weight, false])
+            row.w = row.w + style.piece_w(text.substring(0, n), weight, false)
+            out.append(row)
+            row = CardRow("text", style.text_h())
+            text = text.substring(n, text.length())
+            ww = style.piece_w(text, weight, false)
+        }
+        _add_run(row, text, ink, weight)
+        row.w = row.w + ww
+    }
+    if row.runs.length() > 0 or out.length() == 0 { out.append(row) }
+    return out
+}
+
+// A piece at the end of a row: joined to the last one when it looks the same.
+define _add_run(row: CardRow, text: String, ink: Int, weight: String) -> void {
+    if row.runs.length() > 0 {
+        last: List = row.runs[row.runs.length() - 1]
+        last_ink: Int = last[1]
+        if last_ink == ink and String(last[2]) == weight {
+            last[0] = String(last[0]) + text
+            return
+        }
+    }
+    row.runs.append([text, ink, weight, false])
+}
