@@ -87,6 +87,8 @@ app.run()
   `on_complete_item(editor, item)` when one is picked: answer with
   `show_completion_doc(item, markdown)` and a panel beside the list shows
   its `detail` (as code, in the file's colours) and that documentation.
+- `apply_edits([[start line, start col, end line, end col, new text], ...])`
+  replaces ranges (a rename's) as one undo step, the cursor kept in place.
 - `font`: a monospaced `window.Font` (default: the built-in 8x16 one);
   `set_theme(syntax.light())`; `tab_size` (4).
 

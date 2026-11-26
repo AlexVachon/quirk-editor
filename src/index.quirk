@@ -761,6 +761,55 @@ struct CodeEditor : ui.Widget {
         self._changed()
     }
 
+    ---
+    Replace ranges of the text: `edits` are [start line, start col, end
+    line, end col, new text] (0-based; a rename's, a formatter's), applied
+    as one undo step. The cursor stays where it was in the text (inside a
+    replaced range: at the same distance into the new text).
+    ---
+    define apply_edits(self, edits: List) -> void {
+        if edits.length() == 0 { return }
+        sorted := []
+        for x in edits { sorted.append(x) }
+        sorted.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            xl: Int = x[0]
+            yl: Int = y[0]
+            if xl != yl { return yl - xl }
+            xc: Int = x[1]
+            yc: Int = y[1]
+            return yc - xc
+        })                                            // (the last first: the earlier places don't move)
+        cur := self.cursor.copy()
+        self.extra = []
+        self.buffer.begin_batch()
+        for x in sorted {
+            e: List = x
+            sl: Int = e[0]
+            sc: Int = e[1]
+            el: Int = e[2]
+            ec: Int = e[3]
+            text := String(e[4])
+            a := Pos(sl, sc)
+            b := Pos(el, ec)
+            self.buffer.delete(a, b, cursor=cur, group=true)
+            self.buffer.insert(a, text, cursor=cur, group=true)
+            // The cursor follows (one-line edits on its line before it).
+            if sl == el and sl == cur.line and not text.contains("\n") {
+                if cur.col >= ec {
+                    cur = Pos(cur.line, cur.col + text.length() - (ec - sc))
+                } elif cur.col > sc {
+                    cur = Pos(cur.line, sc + _min(cur.col - sc, text.length()))
+                }
+            }
+        }
+        self.buffer.end_batch()
+        self.cursor = self.buffer.clamp(cur)
+        self.anchor = self.cursor.copy()
+        self._changed()
+    }
+
     --- Remove the selection (if any); true when there was one. ---
     define delete_selection(self) -> Bool {
         if not self.has_selection() { return false }

@@ -971,3 +971,14 @@ define test_completion_doc() -> void {
     test.assert_true(Int(box[0]) >= Int(ed._comp_box[0]) + Int(ed._comp_box[2]))   // (right of the list)
     app.close()
 }
+
+// Edits (a rename's) as one undo step, the cursor kept in its word.
+define test_apply_edits() -> void {
+    ed := editor.CodeEditor("total := 1\nprint(total + total)\n")
+    ed.move_to(editor.Pos(1, 16))                                // in the second "total" of line 2
+    ed.apply_edits([[0, 0, 0, 5, "sum"], [1, 6, 1, 11, "sum"], [1, 14, 1, 19, "sum"]])
+    test.assert_eq(ed.text(), "sum := 1\nprint(sum + sum)\n")
+    test.assert_eq(String(ed.cursor), "2:15")                    // (2 into "sum")
+    ed.undo()
+    test.assert_eq(ed.text(), "total := 1\nprint(total + total)\n")
+}
