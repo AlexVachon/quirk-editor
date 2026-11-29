@@ -549,6 +549,7 @@ struct CodeEditor : ui.Widget {
     matches: List            // the Founds of the search, in order
     find_bar: FindBar        // Ctrl+F / Ctrl+H (null until first opened)
     marks: List              // the Marks shown (diagnostics), by line
+    line_changes: List       // [line, kind] lists: the gutter's change bars (kind "added", "modified", "deleted"), by line
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
     _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
     _line_count: Int         // lines before the last edit (marks below it move with it)
@@ -638,6 +639,7 @@ struct CodeEditor : ui.Widget {
         self.matches = []
         self.find_bar = null
         self.marks = []
+        self.line_changes = []
         self.extra = []
         self._word_mode = false
         self._line_count = self.buffer.line_count()
@@ -681,6 +683,8 @@ struct CodeEditor : ui.Widget {
     define set_text(self, text: String) -> void {
         self.buffer.set_text(text)
         self.highlighter.reset()
+        self.line_changes = []
+        self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
         self.anchor = Pos(0, 0)
         self.top = 0
@@ -1387,6 +1391,27 @@ struct CodeEditor : ui.Widget {
     }
 
     ---
+    Show the lines changed (from git's copy, say) as VS Code does, a bar at
+    the gutter's edge: `changes` [line, kind] lists, kind "added" (green),
+    "modified" (blue) or "deleted" (a red wedge: lines taken out above
+    `line`). They move with the text as it's edited, till given again.
+    Colours: the theme's "added", "modified", "deleted".
+    ---
+    define set_line_changes(self, changes: List) -> void {
+        sorted := []
+        for c in changes { sorted.append(c) }
+        sorted.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            p: Int = x[0]
+            q: Int = y[0]
+            return p - q
+        })
+        self.line_changes = sorted
+        self._line_count = self.buffer.line_count()
+    }
+
+    ---
     The App asks this on every move of the mouse over the editor: what's
     under it is what the hover card is about (the card is the tooltip: no
     text one).
@@ -2072,7 +2097,23 @@ struct CodeEditor : ui.Widget {
         n := self.buffer.line_count()
         delta := n - self._line_count
         self._line_count = n
-        if delta == 0 or d < 0 or self.marks.length() == 0 { return }
+        if delta == 0 or d < 0 { return }
+        if self.line_changes.length() > 0 {
+            moved := []
+            for x in self.line_changes {
+                c: List = x
+                ln: Int = c[0]
+                if ln > d {
+                    ln = ln + delta
+                    if ln < d { continue }           // (its line was taken out)
+                } elif ln == d {
+                    continue
+                }
+                moved.append([ln, c[1]])
+            }
+            self.line_changes = moved
+        }
+        if self.marks.length() == 0 { return }
         kept := []
         for x in self.marks {
             m: Mark = x
@@ -2496,11 +2537,18 @@ struct CodeEditor : ui.Widget {
         find_cur := self._find_color("find_current", "#9e6a03")
         win.clip(self.x, self.y, self.width, self.height)
         r := 0
+        ci := 0
+        while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) < self.top { ci = ci + 1 }
         while r < rows {
             i := self.top + r
             if i >= self.buffer.line_count() { break }
             y := self.y + r * lh
             line := self.buffer.line(i)
+            while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) <= i {
+                ch: List = self.line_changes[ci]
+                if Int(ch[0]) == i { self._change_bar(win, String(ch[1]), self.x + gw - 5, y, lh) }
+                ci = ci + 1
+            }
             if i == self.cursor.line and not has_sel and self.focused {
                 win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
             }
@@ -2579,6 +2627,21 @@ struct CodeEditor : ui.Widget {
         self._draw_link(win, t)
         self._draw_card(win, t)
         self._draw_completions(win, t)
+    }
+
+    // A line's change bar at x (3 px), or the deleted wedge across its top edge.
+    define _change_bar(self, win: window.Window, kind: String, x: Int, y: Int, lh: Int) -> void {
+        if kind == "added" {
+            win.rect(x, y, 3, lh, self._find_color("added", "#2ea043"))
+        } elif kind == "modified" {
+            win.rect(x, y, 3, lh, self._find_color("modified", "#0078d4"))
+        } elif kind == "deleted" {
+            ink := self._find_color("deleted", "#f85149")
+            for k: Int in 0..5 {
+                win.line(x, y - 4 + k, x + k, y - 4 + k, ink)
+                win.line(x, y + k, x + 4 - k, y + k, ink)
+            }
+        }
     }
 
     define _find_color(self, kind: String, fallback: String) -> Int {

@@ -982,3 +982,24 @@ define test_apply_edits() -> void {
     ed.undo()
     test.assert_eq(ed.text(), "total := 1\nprint(total + total)\n")
 }
+
+// The gutter's change bars: sorted, moved with the lines below an edit,
+// gone on the edited line (till given again), drawn; set_text clears them.
+define test_line_changes() -> void {
+    ed := editor.CodeEditor("a\nb\nc\nd\n")
+    ed.set_line_changes([[3, "added"], [1, "modified"], [2, "deleted"]])
+    test.assert_eq(ed.line_changes, [[1, "modified"], [2, "deleted"], [3, "added"]])
+    ed.move_to(P(0, 0))
+    ed.insert("z\n")
+    test.assert_eq(ed.line_changes, [[2, "modified"], [3, "deleted"], [4, "added"]])
+    ed.select(P(3, 0), P(4, 0))
+    ed.delete_selection()
+    test.assert_eq(ed.line_changes, [[2, "modified"], [3, "added"]])
+    if window.available() {
+        app := new_app(ed)
+        app.draw()
+        app.close()
+    }
+    ed.set_text("x\n")
+    test.assert_eq(ed.line_changes, [])
+}
