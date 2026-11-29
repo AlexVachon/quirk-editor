@@ -2826,7 +2826,7 @@ struct CodeEditor : ui.Widget {
             if k == "a" { self.select_all(); return true }
             if k == "c" { self.copy(); return true }
             if k == "x" { self.cut(); return true }
-            if k == "v" { self.paste(); return true }
+            if k == "v" and not e.shift { self.paste(); return true }      // (Ctrl+Shift+V: the app's — an IDE's preview)
             if k == "s" {
                 if self.on_save != null { self.on_save(self) } else { self.save() }
                 return true

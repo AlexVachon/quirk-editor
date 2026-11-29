@@ -1003,3 +1003,14 @@ define test_line_changes() -> void {
     ed.set_text("x\n")
     test.assert_eq(ed.line_changes, [])
 }
+
+// Ctrl+Shift+V isn't paste: the editor leaves it to the app (an IDE's preview).
+define test_ctrl_shift_v_not_taken() -> void {
+    ed := editor.CodeEditor("a\n")
+    e := window.Event("key_down")
+    e.key = "v"
+    e.ctrl = true
+    e.shift = true
+    test.assert_false(ed.handle(e))
+    test.assert_eq(ed.text(), "a\n")
+}
