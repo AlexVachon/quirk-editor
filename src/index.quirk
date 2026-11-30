@@ -101,8 +101,10 @@ struct TextBuffer {
     _batch: Bool         // begin_batch .. end_batch: every edit in one group
     _batch_group: List
     _log: List           // (non-null) every edit made is appended here too
+    read_only: Bool      // edits (typing, paste, undo...) do nothing; set_text still replaces it
 
     define __init(self, text: String = "") -> void {
+        self.read_only = false
         self.lines = []
         self.version = 0
         self._next_version = 1
@@ -174,6 +176,7 @@ struct TextBuffer {
     ---
     define insert(self, at: Pos, text: String, cursor: Pos = null, group: Bool = false) -> Pos {
         p := self.clamp(at)
+        if self.read_only { return p }
         end := self._raw_insert(p, text)
         self._record(_Edit("insert", p, text, cursor != null ? cursor : p, end), group)
         return end
@@ -183,7 +186,7 @@ struct TextBuffer {
     define delete(self, a: Pos, b: Pos, cursor: Pos = null, group: Bool = false) -> String {
         s := self.clamp(_min_pos(a, b))
         e := self.clamp(_max_pos(a, b))
-        if s.same(e) { return "" }
+        if s.same(e) or self.read_only { return "" }
         gone := self.get(s, e)
         self._raw_delete(s, e)
         self._record(_Edit("delete", s, gone, cursor != null ? cursor : e, s), group)
@@ -237,7 +240,7 @@ struct TextBuffer {
 
     --- Take back the last step; returns where the cursor goes (null: nothing to undo). ---
     define undo(self) -> Pos {
-        if self._undo.length() == 0 { return null }
+        if self._undo.length() == 0 or self.read_only { return null }
         group: List = self._undo.pop()
         self._open = false
         i := group.length() - 1
@@ -259,7 +262,7 @@ struct TextBuffer {
 
     --- Do again what `undo` took back; returns where the cursor goes. ---
     define redo(self) -> Pos {
-        if self._redo.length() == 0 { return null }
+        if self._redo.length() == 0 or self.read_only { return null }
         group: List = self._redo.pop()
         cursor: Pos = null
         for g in group {

@@ -1065,3 +1065,27 @@ define test_spacers_click_scroll_draw() -> void {
     test.assert_eq(ed.top, ed.row_count() - 1)
     app.close()
 }
+
+// A read-only buffer: typing, paste, delete, undo do nothing; set_text still replaces it; moving and copying work.
+define test_read_only() -> void {
+    ed := editor.CodeEditor("abc\n")
+    ed.buffer.read_only = true
+    app := new_app(ed)
+    ed.move_to(P(0, 1))
+    typed(app, "zz")
+    key(app, "backspace")
+    key(app, "delete")
+    key(app, "return")
+    ed.select(P(0, 0), P(0, 3))
+    ed.delete_selection()
+    ed.undo()
+    test.assert_eq(ed.text(), "abc\n")
+    test.assert_false(ed.modified())
+    ed.move_to(P(0, 0))
+    key(app, "right")
+    test.assert_true(ed.cursor.same(P(0, 1)))                   // (moving still works)
+    ed.set_text("new\n")
+    test.assert_eq(ed.text(), "new\n")
+    app.close()
+}
+
