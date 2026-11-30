@@ -525,7 +525,7 @@ struct CodeEditor : ui.Widget {
     path: String
     cursor: Pos
     anchor: Pos
-    top: Int
+    top: Int                 // the first row shown (a line, unless there are spacers: row_of)
     scroll_x: Int
     tab_size: Int
     on_change: Callable
@@ -550,6 +550,9 @@ struct CodeEditor : ui.Widget {
     find_bar: FindBar        // Ctrl+F / Ctrl+H (null until first opened)
     marks: List              // the Marks shown (diagnostics), by line
     line_changes: List       // [line, kind] lists: the gutter's change bars (kind "added", "modified", "deleted"), by line
+    spacers: List            // [line, rows]: blank rows drawn above a line (a diff's padding, not text); by line
+    line_colors: List        // [line, colour]: a line's background (a diff's added / removed lines); by line
+    highlights: List         // [line, start col, end col, colour]: ranges painted behind the text (changed words)
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
     _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
     _line_count: Int         // lines before the last edit (marks below it move with it)
@@ -640,6 +643,9 @@ struct CodeEditor : ui.Widget {
         self.find_bar = null
         self.marks = []
         self.line_changes = []
+        self.spacers = []
+        self.line_colors = []
+        self.highlights = []
         self.extra = []
         self._word_mode = false
         self._line_count = self.buffer.line_count()
@@ -684,6 +690,12 @@ struct CodeEditor : ui.Widget {
         self.buffer.set_text(text)
         self.highlighter.reset()
         self.line_changes = []
+        self.spacers = []
+        self.line_colors = []
+        self.highlights = []
+        self.spacers = []
+        self.line_colors = []
+        self.highlights = []
         self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
         self.anchor = Pos(0, 0)
@@ -1391,6 +1403,75 @@ struct CodeEditor : ui.Widget {
     }
 
     ---
+    Blank rows drawn above lines, not part of the text (a side-by-side
+    diff's padding, so the lines that match stay level): `spacers` [line,
+    rows] lists; a line past the last (line_count()) puts rows below the
+    text. They move with the text as it's edited. `top` counts these rows
+    too: with spacers it's a row, not a line (row_of / line_at_row).
+    ---
+    define set_spacers(self, spacers: List) -> void {
+        self.spacers = _by_line(spacers)
+        self._line_count = self.buffer.line_count()
+        most := self.row_count() - 1
+        if self.top > most { self.top = most > 0 ? most : 0 }
+    }
+
+    --- Lines' backgrounds: [line, colour] lists (a diff's added and removed lines). ---
+    define set_line_colors(self, colors: List) -> void {
+        self.line_colors = _by_line(colors)
+    }
+
+    --- Ranges painted behind the text: [line, start col, end col, colour] lists (a diff's changed words). ---
+    define set_highlights(self, ranges: List) -> void {
+        self.highlights = _by_line(ranges)
+    }
+
+    --- The rows of the view: the lines and the spacer rows. ---
+    define row_count(self) -> Int {
+        n := self.buffer.line_count()
+        for x in self.spacers {
+            sp: List = x
+            n = n + Int(sp[1])
+        }
+        return n
+    }
+
+    --- The row line `line` is drawn on (its spacers above it: before). ---
+    define row_of(self, line: Int) -> Int {
+        row := line
+        for x in self.spacers {
+            sp: List = x
+            if Int(sp[0]) > line { break }
+            row = row + Int(sp[1])
+        }
+        return row
+    }
+
+    ---
+    What row `row` shows: [line, spacer] — a line, or (spacer true) one of
+    the blank rows above that line. Past the end: a line >= line_count().
+    ---
+    define line_at_row(self, row: Int) -> List {
+        above := 0
+        for x in self.spacers {
+            sp: List = x
+            l: Int = sp[0]
+            n: Int = sp[1]
+            first := l + above                       // (its first spacer row)
+            if row < first { return [row - above, false] }
+            if row < first + n { return [l, true] }
+            above = above + n
+        }
+        return [row - above, false]
+    }
+
+    // The line of row `row` (a spacer row: the line below it).
+    define _line_of_row(self, row: Int) -> Int {
+        lr := self.line_at_row(row)
+        return lr[0]
+    }
+
+    ---
     Show the lines changed (from git's copy, say) as VS Code does, a bar at
     the gutter's edge: `changes` [line, kind] lists, kind "added" (green),
     "modified" (blue) or "deleted" (a red wedge: lines taken out above
@@ -1424,7 +1505,9 @@ struct CodeEditor : ui.Widget {
     --- Where the word under the point (px, py) starts (null: not on a word). ---
     define word_at(self, px: Int, py: Int) -> Pos {
         if px < self.x + self._gutter_w() or py < self.y { return null }
-        line := self.top + (py - self.y) / self._line_h()
+        lr := self.line_at_row(self.top + (py - self.y) / self._line_h())
+        if Bool(lr[1]) { return null }                   // (a spacer row)
+        line: Int = lr[0]
         if line >= self.buffer.line_count() { return null }
         x := px - self.x - self._gutter_w() - 4 + self.scroll_x
         if x < 0 { return null }
@@ -1500,7 +1583,9 @@ struct CodeEditor : ui.Widget {
     // The character under the point (null: none, past a line's end).
     define _char_at(self, px: Int, py: Int) -> Pos {
         if py < self.y { return null }
-        line := self.top + (py - self.y) / self._line_h()
+        lr := self.line_at_row(self.top + (py - self.y) / self._line_h())
+        if Bool(lr[1]) { return null }
+        line: Int = lr[0]
         if line >= self.buffer.line_count() { return null }
         x := px - self.x - self._gutter_w() - 4 + self.scroll_x
         if x < 0 { return null }
@@ -1720,7 +1805,7 @@ struct CodeEditor : ui.Widget {
         w = _max(200, _min(w, _min(self.width - 16, 70 * cw)))
         h := rows * lh + 4
         at := self._comp_at
-        line_y := self.y + (self.cursor.line - self.top) * lh
+        line_y := self.y + (self.row_of(self.cursor.line) - self.top) * lh
         x := self.x + self._gutter_w() + 4 + self._col_x(self._vcol(at.line, at.col)) - self.scroll_x - icon_w - 2
         if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
         if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
@@ -1919,9 +2004,10 @@ struct CodeEditor : ui.Widget {
         line: Int = lw[0]
         a: Int = lw[1]
         b: Int = lw[2]
-        if line < self.top or line > self.top + self._rows_visible() { return }
+        row := self.row_of(line)
+        if row < self.top or row > self.top + self._rows_visible() { return }
         lh := self._line_h()
-        y := self.y + (line - self.top) * lh
+        y := self.y + (row - self.top) * lh
         x0 := self.x + self._gutter_w() + 4 - self.scroll_x
         xa := x0 + self._col_x(self._vcol(line, a))
         xb := x0 + self._col_x(self._vcol(line, b))
@@ -1969,7 +2055,7 @@ struct CodeEditor : ui.Widget {
         at := self._hover_at
         if at == null and m != null { at = Pos(m.line, m.col) }
         if at == null { return }
-        line_y := self.y + (at.line - self.top) * lh
+        line_y := self.y + (self.row_of(at.line) - self.top) * lh
         text_x := self.x + self._gutter_w() + 4
         x := text_x + self._col_x(self._vcol(at.line, at.col)) - self.scroll_x - pad
         if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
@@ -2098,6 +2184,9 @@ struct CodeEditor : ui.Widget {
         delta := n - self._line_count
         self._line_count = n
         if delta == 0 or d < 0 { return }
+        self.spacers = _shift_lines(self.spacers, d, delta, true)
+        self.line_colors = _shift_lines(self.line_colors, d, delta, false)
+        self.highlights = _shift_lines(self.highlights, d, delta, false)
         if self.line_changes.length() > 0 {
             moved := []
             for x in self.line_changes {
@@ -2480,7 +2569,7 @@ struct CodeEditor : ui.Widget {
 
     --- The text position under the point (px, py). ---
     define pos_at(self, px: Int, py: Int) -> Pos {
-        line := self.top + (py - self.y) / self._line_h()
+        line := self._line_of_row(self.top + (py - self.y) / self._line_h())
         if line < 0 { line = 0 }
         if line >= self.buffer.line_count() { return self.buffer.end() }
         x := px - self.x - self._gutter_w() - 4 + self.scroll_x
@@ -2490,8 +2579,9 @@ struct CodeEditor : ui.Widget {
 
     define _scroll_to_cursor(self) -> void {
         rows := self._rows_visible()
-        if self.cursor.line < self.top { self.top = self.cursor.line }
-        if self.cursor.line >= self.top + rows { self.top = self.cursor.line - rows + 1 }
+        row := self.row_of(self.cursor.line)
+        if row < self.top { self.top = row }
+        if row >= self.top + rows { self.top = row - rows + 1 }
         if self.top < 0 { self.top = 0 }
         text_w := self.width - self._gutter_w() - 8
         x := self._col_x(self._vcol(self.cursor.line, self.cursor.col))
@@ -2502,7 +2592,7 @@ struct CodeEditor : ui.Widget {
 
     define scroll_by(self, lines: Int) -> void {
         self.top = self.top + lines
-        max_top := self.buffer.line_count() - 1
+        max_top := self.row_count() - 1
         if self.top > max_top { self.top = max_top }
         if self.top < 0 { self.top = 0 }
     }
@@ -2531,31 +2621,64 @@ struct CodeEditor : ui.Widget {
         has_sel := self.has_selection()
         text_x := self.x + gw + 4
         self._theme = t
-        mi := self.matches.length() > 0 ? self._first_match_from(Pos(self.top, 0)) : 0
+        first := self._line_of_row(self.top)                  // (the first line shown)
+        mi := self.matches.length() > 0 ? self._first_match_from(Pos(first, 0)) : 0
         ki := 0
         find_bg := self._find_color("find_match", "#623315")
         find_cur := self._find_color("find_current", "#9e6a03")
         win.clip(self.x, self.y, self.width, self.height)
         r := 0
         ci := 0
-        while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) < self.top { ci = ci + 1 }
+        while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) < first { ci = ci + 1 }
+        bi := 0
+        while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) < first { bi = bi + 1 }
+        hi := 0
+        while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) < first { hi = hi + 1 }
         while r < rows {
-            i := self.top + r
-            if i >= self.buffer.line_count() { break }
             y := self.y + r * lh
+            i := self.top + r
+            if self.spacers.length() > 0 {
+                lr := self.line_at_row(i)
+                i = lr[0]
+                if Bool(lr[1]) {
+                    self._draw_spacer(win, gw, y, lh)
+                    r = r + 1
+                    continue
+                }
+            }
+            if i >= self.buffer.line_count() { break }
             line := self.buffer.line(i)
+            colored := false
+            while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) <= i {
+                lc: List = self.line_colors[bi]
+                if Int(lc[0]) == i {
+                    win.rect(self.x + gw, y, self.width - gw, lh, Int(lc[1]))
+                    win.rect(self.x, y, gw - 6, lh, ui.mix(Int(lc[1]), self._color("gutter"), 50))
+                    colored = true
+                }
+                bi = bi + 1
+            }
             while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) <= i {
                 ch: List = self.line_changes[ci]
                 if Int(ch[0]) == i { self._change_bar(win, String(ch[1]), self.x + gw - 5, y, lh) }
                 ci = ci + 1
             }
-            if i == self.cursor.line and not has_sel and self.focused {
+            if i == self.cursor.line and not has_sel and self.focused and not colored {
                 win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
             }
             num := String(i + 1)
             num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
             self._text(win, num, self.x + gw - (num.length() + 1) * cw, y + 1, num_color)
             win.clip(self.x + gw, self.y, self.width - gw, self.height)
+            while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) <= i {
+                hl: List = self.highlights[hi]
+                if Int(hl[0]) == i {
+                    a := self._vcol(i, Int(hl[1]))
+                    b := self._vcol(i, Int(hl[2]))
+                    if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, Int(hl[3])) }
+                }
+                hi = hi + 1
+            }
             if mi < self.matches.length() {
                 while mi < self.matches.length() {
                     f: Found = self.matches[mi]
@@ -2627,6 +2750,21 @@ struct CodeEditor : ui.Widget {
         self._draw_link(win, t)
         self._draw_card(win, t)
         self._draw_completions(win, t)
+    }
+
+    // A spacer row: no text, a faint diagonal hatch (VS Code's diff padding).
+    define _draw_spacer(self, win: window.Window, gw: Int, y: Int, lh: Int) -> void {
+        bg := self._color("background")
+        ink := self._find_color("diff_spacer", "#3a3d41")
+        x0 := self.x + gw
+        w := self.width - gw
+        win.clip(x0, y, w, lh)
+        k := -lh
+        while k < w {
+            win.line(x0 + k, y + lh, x0 + k + lh, y, ink)
+            k = k + 8
+        }
+        win.clip(self.x, self.y, self.width, self.height)
     }
 
     // A line's change bar at x (3 px), or the deleted wedge across its top edge.
@@ -3167,3 +3305,41 @@ struct FindBar {
         }
     }
 }
+
+// `items` ([line, ...] lists) sorted by line (then the next field).
+define _by_line(items: List) -> List {
+    out := []
+    for x in items { out.append(x) }
+    out.sort(fn(a, b) {
+        p: List = a
+        q: List = b
+        if Int(p[0]) != Int(q[0]) { return Int(p[0]) - Int(q[0]) }
+        if p.length() > 2 and q.length() > 2 { return Int(p[1]) - Int(q[1]) }
+        return 0
+    })
+    return out
+}
+
+---
+[line, ...] lists after an edit from line `d` that added (`delta` > 0) or
+took out lines: those below move with their text; those of a line taken
+out go; `keep_at_d`: those on line `d` stay (a spacer above it), else go.
+---
+define _shift_lines(items: List, d: Int, delta: Int, keep_at_d: Bool) -> List {
+    if items.length() == 0 { return items }
+    out := []
+    for x in items {
+        it: List = x
+        ln: Int = it[0]
+        if ln == d and not keep_at_d { continue }
+        if ln > d {
+            ln = ln + delta
+            if ln < d { continue }                   // (its line was taken out)
+        }
+        moved := [ln]
+        for k: Int in 1..it.length() { moved.append(it[k]) }
+        out.append(moved)
+    }
+    return out
+}
+

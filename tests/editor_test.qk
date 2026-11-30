@@ -1014,3 +1014,54 @@ define test_ctrl_shift_v_not_taken() -> void {
     test.assert_false(ed.handle(e))
     test.assert_eq(ed.text(), "a\n")
 }
+
+// Spacer rows (a side-by-side diff's padding): rows that aren't text, above
+// a line or below the last; the rows / lines map both ways, clicks on one
+// go to the line below it, scrolling counts them, edits move them.
+define test_spacers_rows() -> void {
+    ed := editor.CodeEditor("a\nb\nc\nd\n")
+    ed.set_spacers([[2, 3], [5, 2]])                                   // (3 above "c", 2 below the end)
+    test.assert_eq(ed.row_count(), 5 + 3 + 2)
+    test.assert_eq([ed.row_of(0), ed.row_of(1), ed.row_of(2), ed.row_of(3)], [0, 1, 5, 6])
+    test.assert_eq(ed.line_at_row(1), [1, false])
+    test.assert_eq(ed.line_at_row(2), [2, true])
+    test.assert_eq(ed.line_at_row(4), [2, true])
+    test.assert_eq(ed.line_at_row(5), [2, false])
+    test.assert_eq(ed.line_at_row(8), [5, true])                        // (below the text)
+    // A line added above: they move with the text; set_text: gone.
+    ed.move_to(P(0, 0))
+    ed.insert("z\n")
+    test.assert_eq(ed.spacers, [[3, 3], [6, 2]])
+    ed.set_text("x\n")
+    test.assert_eq([ed.spacers, ed.line_colors, ed.highlights], [[], [], []])
+}
+
+define test_spacers_click_scroll_draw() -> void {
+    if not window.available() { return }
+    text := ""
+    for i: Int in 0..60 { text = text + "line " + String(i) + "\n" }
+    ed := editor.CodeEditor(text)
+    app := new_app(ed)
+    lh := ed._line_h()
+    ed.set_spacers([[1, 2]])
+    red := window.hex("#5a1d1d")
+    ed.set_line_colors([[0, red]])
+    ed.set_highlights([[3, 0, 4, window.hex("#a0a000")]])
+    app.draw()
+    // Row 0: line 0 on its colour; rows 1-2: the spacer (no text); row 3: line 1.
+    tx := ed.x + ed._gutter_w() + 4
+    test.assert_eq(app.win.pixel(ed.x + ed.width - 4, ed.y + lh / 2), red % 16777216)
+    test.assert_true(ed.pos_at(tx + 2, ed.y + lh + lh / 2).same(P(1, 0)))          // (a spacer row: the line below)
+    test.assert_true(ed.word_at(tx + 2, ed.y + lh + lh / 2) == null)
+    test.assert_true(ed.pos_at(tx + 2, ed.y + 3 * lh + lh / 2).same(P(1, 0)))
+    test.assert_true(ed.pos_at(tx + 2, ed.y + 4 * lh + lh / 2).same(P(2, 0)))
+    // The highlight: behind "line" of line 3 (row 5).
+    test.assert_eq(app.win.pixel(tx + 1, ed.y + 5 * lh + 1), window.hex("#a0a000") % 16777216)
+    // The cursor kept in view counts the spacer rows; scrolling reaches the last row.
+    ed.move_to(P(59, 0))
+    ed._scroll_to_cursor()
+    test.assert_eq(ed.top, ed.row_of(59) - ed._rows_visible() + 1)
+    ed.scroll_by(1000)
+    test.assert_eq(ed.top, ed.row_count() - 1)
+    app.close()
+}
