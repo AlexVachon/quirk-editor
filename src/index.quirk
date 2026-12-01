@@ -556,6 +556,8 @@ struct CodeEditor : ui.Widget {
     spacers: List            // [line, rows]: blank rows drawn above a line (a diff's padding, not text); by line
     folds: List              // [start, end]: the blocks folded — lines start+1..end hidden, start shown with ⋯; by start
     folding: Bool            // the gutter's fold arrows (false: none, and no folding)
+    line_numbers: Bool       // the gutter's line numbers (false: the fold arrows and change bars only)
+    whitespace: String       // spaces and tabs drawn (dots, arrows): "none", "all", "boundary" (not one between words), "trailing", "selection"
     _hidden: List            // the folds' hidden lines, merged: [first, last] each, by first
     line_colors: List        // [line, colour]: a line's background (a diff's added / removed lines); by line
     highlights: List         // [line, start col, end col, colour]: ranges painted behind the text (changed words)
@@ -659,6 +661,8 @@ struct CodeEditor : ui.Widget {
         self.spacers = []
         self.folds = []
         self.folding = true
+        self.line_numbers = true
+        self.whitespace = "none"
         self._hidden = []
         self.line_colors = []
         self.highlights = []
@@ -740,6 +744,9 @@ struct CodeEditor : ui.Widget {
         t.font = self.font
         t.colors = self.colors
         t.tab_size = self.tab_size
+        t.line_numbers = self.line_numbers
+        t.whitespace = self.whitespace
+        t.folding = self.folding
         t.set_language(self.language)
         t.saved_version = self.saved_version
         t.cursor = self.cursor.copy()
@@ -3058,9 +3065,54 @@ struct CodeEditor : ui.Widget {
     }
 
     define _gutter_w(self) -> Int {
+        if not self.line_numbers { return 2 * self._char_w() + self._fold_w() }     // (the change bars' room)
         digits := String(self.buffer.line_count()).length()
         if digits < 3 { digits = 3 }
         return (digits + 3) * self._char_w() + self._fold_w()
+    }
+
+    // Line `i`'s spaces and tabs as `whitespace` says: a dot in a space's
+    // cell, an arrow across a tab's (row y; text at text_x).
+    define _draw_whitespace(self, win: window.Window, i: Int, line: String, y: Int, lh: Int, text_x: Int,
+                            sel_s: Pos, sel_e: Pos, has_sel: Bool) -> void {
+        mode := self.whitespace
+        if mode == "none" or mode == "" { return }
+        n := line.length()
+        if n == 0 { return }
+        last := n
+        while last > 0 and (line[last - 1] == " " or line[last - 1] == "\t") { last = last - 1 }
+        ink := ui.mix(self._color("gutter_text"), self._color("background"), 45)
+        cw := self._char_w()
+        d := _max(2, cw / 5)
+        left := self.x + self._gutter_w()
+        for c: Int in 0..n {
+            ch := line[c]
+            if ch != " " and ch != "\t" { continue }
+            show := true
+            if mode == "trailing" {
+                show = c >= last
+            } elif mode == "boundary" {
+                // (one space between two words: not shown)
+                show = not (ch == " " and c > 0 and c + 1 < n and line[c - 1] != " " and line[c - 1] != "\t" and
+                            line[c + 1] != " " and line[c + 1] != "\t")
+            } elif mode == "selection" {
+                at := Pos(i, c)
+                show = has_sel and not at.before(sel_s) and at.before(sel_e)
+            }
+            if not show { continue }
+            a := text_x + self._col_x(self._vcol(i, c)) - self.scroll_x
+            if a + cw < left { continue }
+            if a > self.x + self.width { break }
+            if ch == " " {
+                win.rect(a + (cw - d) / 2, y + lh / 2 - d / 2, d, d, ink)
+            } else {
+                b := text_x + self._col_x(self._vcol(i, c + 1)) - self.scroll_x
+                my := y + lh / 2
+                win.line(a + 2, my, b - 3, my, ink)
+                win.line(b - 3, my, b - 6, my - 3, ink)
+                win.line(b - 3, my, b - 6, my + 3, ink)
+            }
+        }
     }
 
     // The fold arrows' column (at the gutter's right, before the change bars).
@@ -3250,9 +3302,11 @@ struct CodeEditor : ui.Widget {
             if i == self.cursor.line and not has_sel and self.focused and not colored {
                 win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
             }
-            num := String(i + 1)
-            num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
-            self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
+            if self.line_numbers {
+                num := String(i + 1)
+                num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
+                self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
+            }
             if fold_starts != null { self._draw_fold_arrow(win, i, y, lh, fold_starts) }
             win.clip(self.x + gw, self.y, self.width - gw, self.height)
             while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) <= i {
@@ -3284,6 +3338,7 @@ struct CodeEditor : ui.Widget {
                 b := i == sel_e.line ? self._vcol(i, sel_e.col) : self._vcol(i, line.length()) + 1
                 if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
             }
+            self._draw_whitespace(win, i, line, y, lh, text_x, sel_s, sel_e, has_sel)
             for tk in self.highlighter.tokens(self.buffer.lines, i) {
                 tok: syntax.Token = tk
                 piece := line.substring(tok.start, tok.end)

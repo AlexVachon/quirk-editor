@@ -1274,3 +1274,45 @@ define test_signature_card() -> void {
     test.assert_false(ed.signature_shown())
     app.close()
 }
+
+// Line numbers off: a narrower gutter, no numbers; whitespace drawn as
+// dots ("all"), only the line's end ("trailing"), none ("none").
+define test_line_numbers_and_whitespace() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a b  \nx\n")
+    app := new_app(ed)
+    lh := ed._line_h()
+    cw := ed._char_w()
+    wide := ed._gutter_w()
+    ed.line_numbers = false
+    test.assert_true(ed._gutter_w() < wide)
+    ed.line_numbers = true
+    bg := ed._color("background") % 16777216
+    // The dot of the space at col 1 (between words) and col 3 (trailing).
+    tx := ed.x + ed._gutter_w() + 4
+    cy := ed.y + lh / 2
+    dot := fn(col) {
+        x0 := tx + ed._col_x(col)
+        found := false
+        for yy: Int in (cy - 2)..(cy + 3) {
+            for xx: Int in (x0)..(x0 + cw) {
+                if app.win.pixel(xx, yy) != bg and not found { found = true }
+            }
+        }
+        return found
+    }
+    ed.move_to(P(1, 0))                                       // (the current line's colour elsewhere)
+    ed.whitespace = "none"
+    app.draw()
+    test.assert_false(Bool(dot(1)) or Bool(dot(3)))
+    ed.whitespace = "all"
+    app.draw()
+    test.assert_true(Bool(dot(1)) and Bool(dot(3)))
+    ed.whitespace = "trailing"
+    app.draw()
+    test.assert_true(not Bool(dot(1)) and Bool(dot(3)))
+    ed.whitespace = "boundary"
+    app.draw()
+    test.assert_true(not Bool(dot(1)) and Bool(dot(3)))
+    app.close()
+}
