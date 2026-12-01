@@ -558,6 +558,10 @@ struct CodeEditor : ui.Widget {
     folding: Bool            // the gutter's fold arrows (false: none, and no folding)
     line_numbers: Bool       // the gutter's line numbers (false: the fold arrows and change bars only)
     wrap: Bool               // long lines wrap at the editor's width (word wrap; not in a diff: spacers)
+    sticky: Bool             // sticky scroll: the first lines of the blocks the top line is in, pinned at the top
+    _sticky: List            // the lines pinned now (drawn; clicked: gone to)
+    _ranges: List            // fold_ranges() cached for _ranges_key
+    _ranges_key: Int
     breakpoints: List        // the lines with a breakpoint (red dots at the gutter's left; they move with edits), sorted
     stopped_line: Int        // the line a debugged program is paused at (a yellow arrow and band; -1: none)
     on_breakpoint: Callable  // on_breakpoint(editor, line): the gutter's left edge clicked (toggle one there)
@@ -672,6 +676,10 @@ struct CodeEditor : ui.Widget {
         self.folding = true
         self.line_numbers = true
         self.wrap = false
+        self.sticky = false
+        self._sticky = []
+        self._ranges = []
+        self._ranges_key = -1
         self.breakpoints = []
         self.stopped_line = -1
         self.on_breakpoint = null
@@ -765,6 +773,7 @@ struct CodeEditor : ui.Widget {
         t.tab_size = self.tab_size
         t.line_numbers = self.line_numbers
         t.wrap = self.wrap
+        t.sticky = self.sticky
         for b in self.breakpoints { t.breakpoints.append(b) }
         t.whitespace = self.whitespace
         t.folding = self.folding
@@ -3379,6 +3388,92 @@ struct CodeEditor : ui.Widget {
         }
     }
 
+    // The blocks' ranges (fold_ranges), worked out again only after an edit.
+    define _blocks(self) -> List {
+        if self._ranges_key != self._rows_gen {
+            self._ranges = self.fold_ranges()
+            self._ranges_key = self._rows_gen
+        }
+        return self._ranges
+    }
+
+    ---
+    Sticky scroll: the first lines of the blocks the line under the pinned
+    ones is in, outermost first, at most 5 (comment runs and docstrings
+    left out). The pinned lines cover rows, so it settles in a few rounds.
+    ---
+    define sticky_lines(self) -> List {
+        if not self.sticky or self.buffer.line_count() == 0 { return [] }
+        mark := self.language != null ? self.language.line_comment() : ""
+        out := []
+        n := 0
+        for round: Int in 0..6 {
+            under := self._line_of_row(self.top + n)          // (the first line not under a pinned one)
+            got := []
+            for x in self._blocks() {
+                r: List = x
+                a: Int = r[0]
+                e: Int = r[1]
+                if a >= under { break }
+                if under > e + 1 { continue }                  // (a block that ended above it; its } line still counts)
+                t := self.buffer.line(a).trim()
+                if t == "---" or (mark != "" and t.startswith(mark)) { continue }
+                if got.length() < 5 { got.append(a) }
+            }
+            out = got
+            if got.length() == n { break }
+            n = got.length()
+        }
+        // (a header still in view below its pinned row isn't pinned)
+        kept := []
+        for x in out {
+            line := Int(x)
+            if self.row_of(line) <= self.top + kept.length() { kept.append(line) }
+        }
+        return kept
+    }
+
+    // The pinned lines over the top rows: their numbers, their text in its colours, a line under them.
+    define _draw_sticky(self, win: window.Window, t: ui.Theme) -> void {
+        self._sticky = self.sticky_lines()
+        if self._sticky.length() == 0 { return }
+        lh := self._line_h()
+        cw := self._char_w()
+        gw := self._gutter_w()
+        text_x := self.x + gw + 4
+        bg := self._color("background")
+        win.clip(self.x, self.y, self.width, self.height)
+        k := 0
+        for x in self._sticky {
+            i := Int(x)
+            y := self.y + k * lh
+            win.rect(self.x, y, self.width, lh, bg)
+            win.rect(self.x, y, gw, lh, self._color("gutter"))
+            if self.line_numbers {
+                num := String(i + 1)
+                self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, self._color("gutter_text"))
+            }
+            win.clip(self.x + gw, y, self.width - gw, lh)
+            line := self.buffer.line(i)
+            sx := self._wrapping() ? 0 : self.scroll_x
+            for tk in self.highlighter.tokens(self.buffer.lines, i) {
+                tok: syntax.Token = tk
+                piece := line.substring(tok.start, tok.end)
+                if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
+                px := text_x + self._col_x(self._vcol(i, tok.start)) - sx
+                if px > self.x + self.width { break }
+                self._text(win, piece, px, y + 1, self._color(tok.kind))
+            }
+            win.clip(self.x, self.y, self.width, self.height)
+            k = k + 1
+        }
+        // (the edge under them, as VS Code's shadow)
+        edge := self.y + k * lh
+        win.rect(self.x, edge, self.width, 1, ui.mix(bg, window.black(), 45))
+        win.rect(self.x, edge + 1, self.width, 1, ui.mix(bg, window.black(), 20))
+        win.unclip()
+    }
+
     // A breakpoint's red dot (a faint one where the mouse could put one) and
     // the paused line's yellow arrow, at the gutter's left edge.
     define _draw_debug_marks(self, win: window.Window, i: Int, y: Int, lh: Int) -> void {
@@ -3695,6 +3790,7 @@ struct CodeEditor : ui.Widget {
         if self._finding() { self.find_bar.draw(win, t) }
         if not self.focused { self._ctrl = false }          // (its key_up went elsewhere)
         self._draw_link(win, t)
+        self._draw_sticky(win, t)
         self._draw_card(win, t)
         self._draw_signature(win, t)
         self._draw_completions(win, t)
@@ -3823,6 +3919,16 @@ struct CodeEditor : ui.Widget {
             }
         }
         if e.kind == "mouse_down" { self._sig = null }
+        if e.kind == "mouse_down" and e.button == 1 and self._sticky.length() > 0 and self.contains(e.x, e.y) and
+           e.y < self.y + self._sticky.length() * self._line_h() and e.x >= self.x + self._gutter_w() {
+            // A pinned line clicked: the cursor on it, it where it's drawn.
+            k := (e.y - self.y) / self._line_h()
+            line: Int = self._sticky[k]
+            self.top = _max(0, self.row_of(line) - k)
+            self.move_to(Pos(line, _leading_ws(self.buffer.line(line)).length()))
+            self.top = _max(0, self.row_of(line) - k)
+            return true
+        }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._fold_click(e.x, e.y) { return true }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
             p := self.pos_at(e.x, e.y)

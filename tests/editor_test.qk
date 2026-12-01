@@ -1430,3 +1430,41 @@ define test_breakpoints_and_stopped_line() -> void {
     ed.set_stopped(-1)
     app.close()
 }
+
+// Sticky scroll: the blocks the top line is in, their first lines pinned
+// (outermost first; comments not); a pinned one clicked: the cursor there.
+define test_sticky_scroll() -> void {
+    if not window.available() { return }
+    text := "// top comment\n// more\nstruct S {\n"
+    for i: Int in 0..20 { text = text + "    a" + String(i) + ": Int\n" }
+    text = text + "    define f(self) -> void {\n"
+    for i: Int in 0..30 { text = text + "        print(" + String(i) + ")\n" }
+    text = text + "    }\n}\n"
+    for i: Int in 0..30 { text = text + "x" + String(i) + " := 1\n" }
+    ed := editor.CodeEditor(text, syntax.quirk())
+    app := new_app(ed)
+    ed.sticky = true
+    lh := ed._line_h()
+    test.assert_eq(ed.sticky_lines(), [])                    // (the top: nothing above)
+    ed.top = 10                                              // (in S's fields)
+    test.assert_eq(ed.sticky_lines(), [2])
+    ed.top = 30                                              // (in f)
+    test.assert_eq(ed.sticky_lines(), [2, 23])
+    ed.top = 60                                              // (past both)
+    test.assert_eq(ed.sticky_lines(), [])
+    // Drawn over the top rows; the second clicked: f's line.
+    ed.top = 30
+    app.draw()
+    test.assert_eq(ed._sticky, [2, 23])
+    e := window.Event("mouse_down")
+    e.button = 1
+    e.clicks = 1
+    e.x = ed.x + ed._gutter_w() + 20
+    e.y = ed.y + lh + lh / 2
+    app.dispatch(e)
+    test.assert_eq(ed.cursor.line, 23)
+    test.assert_eq(ed.row_of(23) - ed.top, 1)                // (where its pinned row was)
+    ed.sticky = false
+    test.assert_eq(ed.sticky_lines(), [])
+    app.close()
+}
