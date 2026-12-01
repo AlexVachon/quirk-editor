@@ -1316,3 +1316,80 @@ define test_line_numbers_and_whitespace() -> void {
     test.assert_true(not Bool(dot(1)) and Bool(dot(3)))
     app.close()
 }
+
+// Word wrap: a long line in several rows (after the last space that fits;
+// a word too long for a row where it fills it); clicks, Up / Down and the
+// cursor by rows; folds and wrapped lines together; drawn row by row.
+define test_pieces() -> void {
+    test.assert_eq(String(editor._pieces("aaa bbb ccc", 5, 4)), String([[0, 4], [4, 8], [8, 11]]))
+    test.assert_eq(String(editor._pieces("abcdefghij", 4, 4)), String([[0, 4], [4, 8], [8, 10]]))
+    test.assert_eq(String(editor._pieces("short", 40, 4)), String([[0, 5]]))
+    test.assert_eq(String(editor._pieces("", 40, 4)), String([[0, 0]]))
+}
+
+define test_word_wrap() -> void {
+    if not window.available() { return }
+    long := ""
+    for i: Int in 0..40 { long = long + "word" + String(i) + " " }
+    ed := editor.CodeEditor("first\n" + long + "\nlast\n")
+    app := new_app(ed)
+    lh := ed._line_h()
+    test.assert_eq(ed.row_count(), 4)
+    ed.wrap = true
+    app.layout()
+    rows := ed.row_count()
+    test.assert_true(rows > 5)
+    cols := ed._wrap_cols()
+    // Line 1's pieces: none wider than the row, each (but the last) ending after a space.
+    e: List = ed._wrows[1]
+    b: Int = e[2]
+    test.assert_true(b <= cols and ed.buffer.line(1)[b - 1] == " ")
+    test.assert_eq(ed.row_of(2), rows - 2)
+    test.assert_eq(ed.row_of_pos(editor.Pos(1, 0)), 1)
+    test.assert_eq(ed.row_of_pos(editor.Pos(1, b)), 2)
+    // A click on the second row of line 1: in its second piece.
+    tx := ed.x + ed._gutter_w() + 4
+    p := ed.pos_at(tx + 2 * ed._char_w(), ed.y + 2 * lh + lh / 2)
+    test.assert_true(p.same(editor.Pos(1, b + 2)))
+    // Down from line 1's first row: its second row, the same column in it.
+    ed.move_to(editor.Pos(1, 3))
+    ed._vertical(1, false)
+    test.assert_true(ed.cursor.same(editor.Pos(1, b + 3)))
+    ed._vertical(-1, false)
+    test.assert_true(ed.cursor.same(editor.Pos(1, 3)))
+    // Drawn: the second row has line 1's text (not empty), not line 2's.
+    app.draw()
+    bg := ed._color("background") % 16777216
+    inked := false
+    for xx: Int in (tx)..(tx + 6 * ed._char_w()) {
+        for yy: Int in (ed.y + 2 * lh + 2)..(ed.y + 3 * lh - 2) {
+            if app.win.pixel(xx, yy) != bg { inked = true }
+        }
+    }
+    test.assert_true(inked)
+    // Typing at the end of the long line: more rows; wrap off: one row per line.
+    ed.move_to(editor.Pos(1, ed.buffer.line(1).length()))
+    for k: Int in 0..cols { ed.insert("x") }
+    test.assert_true(ed.row_count() > rows)
+    ed.wrap = false
+    test.assert_eq(ed.row_count(), 4)
+    app.close()
+}
+
+define test_wrap_with_folds() -> void {
+    if not window.available() { return }
+    long := ""
+    for i: Int in 0..30 { long = long + "item" + String(i) + " " }
+    ed := editor.CodeEditor("block {\n    " + long + "\n}\nafter\n", syntax.quirk())
+    app := new_app(ed)
+    ed.wrap = true
+    app.layout()
+    before := ed.row_count()
+    test.assert_true(before > 5)
+    ed.toggle_fold(0)
+    test.assert_eq(ed.row_count(), 4)                         // (block {, }, after, the empty last line)
+    test.assert_eq(ed._line_of_row(1), 2)
+    ed.toggle_fold(0)
+    test.assert_eq(ed.row_count(), before)
+    app.close()
+}

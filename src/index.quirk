@@ -557,6 +557,12 @@ struct CodeEditor : ui.Widget {
     folds: List              // [start, end]: the blocks folded — lines start+1..end hidden, start shown with ⋯; by start
     folding: Bool            // the gutter's fold arrows (false: none, and no folding)
     line_numbers: Bool       // the gutter's line numbers (false: the fold arrows and change bars only)
+    wrap: Bool               // long lines wrap at the editor's width (word wrap; not in a diff: spacers)
+    _wrows: List             // wrapping: the rows shown — [line, start col, end col, first of its line, last of its line]
+    _wfirst: List            // wrapping: each line's first row (a folded line: its fold's line's)
+    _wkey: String            // what _wrows were laid out for (the text's version, the width, the folds)
+    _wcache: Map             // a line's text -> its pieces (wrapping: lines that didn't change aren't split again)
+    _rows_gen: Int           // bumped when the folds or the spacers change (the rows again)
     whitespace: String       // spaces and tabs drawn (dots, arrows): "none", "all", "boundary" (not one between words), "trailing", "selection"
     _hidden: List            // the folds' hidden lines, merged: [first, last] each, by first
     line_colors: List        // [line, colour]: a line's background (a diff's added / removed lines); by line
@@ -662,6 +668,12 @@ struct CodeEditor : ui.Widget {
         self.folds = []
         self.folding = true
         self.line_numbers = true
+        self.wrap = false
+        self._wrows = []
+        self._wfirst = []
+        self._wkey = ""
+        self._wcache = {}
+        self._rows_gen = 0
         self.whitespace = "none"
         self._hidden = []
         self.line_colors = []
@@ -722,6 +734,7 @@ struct CodeEditor : ui.Widget {
         self.line_colors = []
         self.highlights = []
         self._sig = null
+        self._rows_gen = self._rows_gen + 1
         self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
         self.anchor = Pos(0, 0)
@@ -745,6 +758,7 @@ struct CodeEditor : ui.Widget {
         t.colors = self.colors
         t.tab_size = self.tab_size
         t.line_numbers = self.line_numbers
+        t.wrap = self.wrap
         t.whitespace = self.whitespace
         t.folding = self.folding
         t.set_language(self.language)
@@ -771,6 +785,7 @@ struct CodeEditor : ui.Widget {
     define follow(self, dirty: Int) -> void {
         if dirty >= 0 { self.highlighter.changed(dirty) } else { self.highlighter.reset() }
         self._fix_folds(dirty, self.buffer.line_count() - self._line_count)
+        self._rows_gen = self._rows_gen + 1
         self._shift_marks(dirty >= 0 ? dirty : 0)
         self._line_count = self.buffer.line_count()
         self.cursor = self.buffer.clamp(self.cursor)
@@ -1165,6 +1180,7 @@ struct CodeEditor : ui.Widget {
         if d >= 0 { self.highlighter.changed(d) }
         if self.search_text != "" { self._find_all() }
         self._fix_folds(d, self.buffer.line_count() - self._line_count)
+        self._rows_gen = self._rows_gen + 1                 // (wrapping: the rows again — a typed group keeps its version)
         self._shift_marks(d)
         self._hover_at = null
         self._hover_text = ""
@@ -1497,6 +1513,7 @@ struct CodeEditor : ui.Widget {
     ---
     define set_spacers(self, spacers: List) -> void {
         self.spacers = _by_line(spacers)
+        self._rows_gen = self._rows_gen + 1
         self._line_count = self.buffer.line_count()
         most := self.row_count() - 1
         if self.top > most { self.top = most > 0 ? most : 0 }
@@ -1512,8 +1529,12 @@ struct CodeEditor : ui.Widget {
         self.highlights = _by_line(ranges)
     }
 
-    --- The rows of the view: the lines (but the folded ones) and the spacer rows. ---
+    --- The rows of the view: the lines (but the folded ones; wrapping: each its pieces) and the spacer rows. ---
     define row_count(self) -> Int {
+        if self._wrapping() {
+            self._layout()
+            return self._wrows.length()
+        }
         n := self.buffer.line_count()
         for x in self._hidden {
             h: List = x
@@ -1528,6 +1549,14 @@ struct CodeEditor : ui.Widget {
 
     --- The row line `line` is drawn on (its spacers above it: before; a folded line: its fold's first line's). ---
     define row_of(self, line: Int) -> Int {
+        if self._wrapping() {
+            self._layout()
+            n := self.buffer.line_count()
+            if line >= n { return self._wrows.length() + (line - n) }
+            if line < 0 { return 0 }
+            first: Int = self._wfirst[line]
+            return first
+        }
         shown := self.shown_line(line)
         row := self._visible_index(shown)
         line = shown
@@ -1544,6 +1573,13 @@ struct CodeEditor : ui.Widget {
     the blank rows above that line. Past the end: a line >= line_count().
     ---
     define line_at_row(self, row: Int) -> List {
+        if self._wrapping() {
+            self._layout()
+            if row < 0 { row = 0 }
+            if row >= self._wrows.length() { return [self.buffer.line_count() + row - self._wrows.length(), false] }
+            e: List = self._wrows[row]
+            return [Int(e[0]), false]
+        }
         above := 0
         for x in self.spacers {
             sp: List = x
@@ -1555,6 +1591,130 @@ struct CodeEditor : ui.Widget {
             above = above + n
         }
         return [self._line_of_visible(row - above), false]
+    }
+
+    // ----- word wrap -----
+
+    --- Lines wrap now: `wrap` set, a width to wrap at, no spacers (a diff's sides line up row by row). ---
+    define _wrapping(self) -> Bool {
+        return self.wrap and self.width > 0 and self.spacers.length() == 0
+    }
+
+    // The columns a row holds (wrapping): the text's width, a cell kept for the cursor.
+    define _wrap_cols(self) -> Int {
+        w := self.width - self._gutter_w() - 8 - self._char_w()
+        cols := Int(Double(w) / self._char_wf())
+        return cols < 10 ? 10 : cols
+    }
+
+    // The rows again if the text, the width or the folds changed since.
+    define _layout(self) -> void {
+        cols := self._wrap_cols()
+        key := String(self.buffer.version) + "|" + String(cols) + "|" + String(self.tab_size) + "|" + String(self._rows_gen) + "|" +
+               String(self.buffer.line_count())
+        if key == self._wkey { return }
+        shape := String(cols) + "|" + String(self.tab_size)
+        if not self._wcache.has("|" + shape) { self._wcache = {"|" + shape: []} }          // (another width: split anew)
+        self._wkey = key
+        rows := []
+        first := []
+        n := self.buffer.line_count()
+        for i: Int in 0..n {
+            if self._hidden.length() > 0 and self.hidden(i) {
+                h: Int = first[self.shown_line(i)]
+                first.append(h)
+                continue
+            }
+            text := self.buffer.line(i)
+            segs: List = null
+            if self._wcache.has(text) {
+                segs = self._wcache[text]
+            } else {
+                segs = _pieces(text, cols, self.tab_size)
+                self._wcache[text] = segs
+            }
+            first.append(rows.length())
+            k := 0
+            for x in segs {
+                sg: List = x
+                rows.append([i, Int(sg[0]), Int(sg[1]), k == 0, k == segs.length() - 1])
+                k = k + 1
+            }
+        }
+        self._wrows = rows
+        self._wfirst = first
+    }
+
+    --- The row position `p` is drawn on (wrapping: the piece of its line it's in). ---
+    define row_of_pos(self, p: Pos) -> Int {
+        if not self._wrapping() { return self.row_of(p.line) }
+        r := self.row_of(p.line)
+        if p.line >= self.buffer.line_count() or self.hidden(p.line) { return r }
+        while r < self._wrows.length() {
+            e: List = self._wrows[r]
+            if Int(e[0]) != p.line or Bool(e[4]) or p.col < Int(e[2]) { return r }
+            r = r + 1
+        }
+        return r
+    }
+
+    // Wrapping: the row's [line, start col, end col, first, last] (null: past the rows, or not wrapping).
+    define _row_piece(self, row: Int) -> List {
+        if not self._wrapping() { return null }
+        self._layout()
+        if row < 0 or row >= self._wrows.length() { return null }
+        e: List = self._wrows[row]
+        return e
+    }
+
+    // Where the piece of line `line` holding `col` starts (0: not wrapping).
+    define _piece_start(self, line: Int, col: Int) -> Int {
+        if not self._wrapping() or line >= self.buffer.line_count() { return 0 }
+        e := self._row_piece(self.row_of_pos(Pos(line, col)))
+        return e != null ? Int(e[1]) : 0
+    }
+
+    --- The x on screen of (line, col) (scrolled; wrapping: from its piece's start). ---
+    define screen_x(self, line: Int, col: Int) -> Int {
+        text_x := self.x + self._gutter_w() + 4
+        shift := self._wrapping() ? self._col_x(self._vcol(line, self._piece_start(line, col))) : self.scroll_x
+        return text_x + self._col_x(self._vcol(line, col)) - shift
+    }
+
+    --- The y on screen of the top of position `p`'s row. ---
+    define screen_y(self, p: Pos) -> Int {
+        return self.y + (self.row_of_pos(p) - self.top) * self._line_h()
+    }
+
+    // The point (px, py) in the text: [line, col, spacer row] (col: the
+    // nearest boundary when `round`, else the character under it; -1 left
+    // of the text). Past the last row: [line_count(), 0, false].
+    define _at_point(self, px: Int, py: Int, round: Bool) -> List {
+        row := self.top + (py - self.y) / self._line_h()
+        x := px - self.x - self._gutter_w() - 4
+        if self._wrapping() {
+            e := self._row_piece(row)
+            if e == null { return [self.buffer.line_count(), 0, false] }
+            line: Int = e[0]
+            a: Int = e[1]
+            b: Int = e[2]
+            last: Bool = e[4]
+            if x < 0 and not round { return [line, -1, false] }
+            v := self._vcol(line, a) + Int(Double(x) / self._char_wf() + (round ? 0.5 : 0.0))
+            col := self._col_at_vcol(line, v < 0 ? 0 : v)
+            if col < a { col = a }
+            most := last ? b : (b > a ? b - 1 : a)              // (a piece's end is the next one's start)
+            if col > most { col = most }
+            return [line, col, false]
+        }
+        lr := self.line_at_row(row)
+        line: Int = lr[0]
+        if Bool(lr[1]) { return [line, 0, true] }
+        x = x + self.scroll_x
+        if x < 0 and not round { return [line, -1, false] }
+        v := Int(Double(x) / self._char_wf() + (round ? 0.5 : 0.0))
+        if line >= self.buffer.line_count() { return [line, 0, false] }
+        return [line, self._col_at_vcol(line, v < 0 ? 0 : v), false]
     }
 
     // How many lines before `line` are shown (its place among them).
@@ -1828,6 +1988,7 @@ struct CodeEditor : ui.Widget {
             out.append([a, b])
         }
         self._hidden = out
+        self._rows_gen = self._rows_gen + 1
     }
 
     // Line `line` is to be seen (the cursor went there: a search, Go to
@@ -1926,14 +2087,13 @@ struct CodeEditor : ui.Widget {
     --- Where the word under the point (px, py) starts (null: not on a word). ---
     define word_at(self, px: Int, py: Int) -> Pos {
         if px < self.x + self._gutter_w() or py < self.y { return null }
-        lr := self.line_at_row(self.top + (py - self.y) / self._line_h())
-        if Bool(lr[1]) { return null }                   // (a spacer row)
-        line: Int = lr[0]
+        at := self._at_point(px, py, false)
+        if Bool(at[2]) { return null }                   // (a spacer row)
+        line: Int = at[0]
         if line >= self.buffer.line_count() { return null }
-        x := px - self.x - self._gutter_w() - 4 + self.scroll_x
-        if x < 0 { return null }
+        col: Int = at[1]
+        if col < 0 { return null }
         text := self.buffer.line(line)
-        col := self._col_at_vcol(line, Int(Double(x) / self._char_wf()))
         if col >= text.length() or not _is_word(text[col]) { return null }
         while col > 0 and _is_word(text[col - 1]) { col = col - 1 }
         return Pos(line, col)
@@ -1999,10 +2159,9 @@ struct CodeEditor : ui.Widget {
         w := _min(max_w, _max(label.length() * cw, doc_w) + 2 * pad)
         h := lh + 2 * pad + (doc_h > 0 ? doc_h + 5 : 0)
         h = _min(h, _max(lh + 2 * pad, self.height / 2))
-        line_y := self.y + (self.row_of(self.cursor.line) - self.top) * lh
-        text_x := self.x + self._gutter_w() + 4
+        line_y := self.screen_y(self.cursor)
         // (the parameter typed over the cursor)
-        x := text_x + self._col_x(self._vcol(self.cursor.line, self.cursor.col)) - self.scroll_x - pad - (a >= 0 ? a * cw : 0)
+        x := self.screen_x(self.cursor.line, self.cursor.col) - pad - (a >= 0 ? a * cw : 0)
         if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
         if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
         y := line_y - h - 2
@@ -2098,14 +2257,12 @@ struct CodeEditor : ui.Widget {
     // The character under the point (null: none, past a line's end).
     define _char_at(self, px: Int, py: Int) -> Pos {
         if py < self.y { return null }
-        lr := self.line_at_row(self.top + (py - self.y) / self._line_h())
-        if Bool(lr[1]) { return null }
-        line: Int = lr[0]
+        at := self._at_point(px, py, false)
+        if Bool(at[2]) { return null }
+        line: Int = at[0]
         if line >= self.buffer.line_count() { return null }
-        x := px - self.x - self._gutter_w() - 4 + self.scroll_x
-        if x < 0 { return null }
-        col := self._col_at_vcol(line, Int(Double(x) / self._char_wf()))
-        if col >= self.buffer.line(line).length() { return null }
+        col: Int = at[1]
+        if col < 0 or col >= self.buffer.line(line).length() { return null }
         return Pos(line, col)
     }
 
@@ -2320,8 +2477,8 @@ struct CodeEditor : ui.Widget {
         w = _max(200, _min(w, _min(self.width - 16, 70 * cw)))
         h := rows * lh + 4
         at := self._comp_at
-        line_y := self.y + (self.row_of(self.cursor.line) - self.top) * lh
-        x := self.x + self._gutter_w() + 4 + self._col_x(self._vcol(at.line, at.col)) - self.scroll_x - icon_w - 2
+        line_y := self.screen_y(self.cursor)
+        x := self.screen_x(at.line, at.col) - icon_w - 2
         if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
         if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
         y := line_y + lh + 1
@@ -2519,13 +2676,12 @@ struct CodeEditor : ui.Widget {
         line: Int = lw[0]
         a: Int = lw[1]
         b: Int = lw[2]
-        row := self.row_of(line)
+        row := self.row_of_pos(Pos(line, a))
         if row < self.top or row > self.top + self._rows_visible() { return }
         lh := self._line_h()
         y := self.y + (row - self.top) * lh
-        x0 := self.x + self._gutter_w() + 4 - self.scroll_x
-        xa := x0 + self._col_x(self._vcol(line, a))
-        xb := x0 + self._col_x(self._vcol(line, b))
+        xa := self.screen_x(line, a)
+        xb := xa + self._col_x(self._vcol(line, b)) - self._col_x(self._vcol(line, a))
         win.clip(self.x + self._gutter_w(), self.y, self.width - self._gutter_w(), self.height)
         win.rect(xa, y + lh - 2, xb - xa, 1, t.accent)
         win.unclip()
@@ -2570,9 +2726,8 @@ struct CodeEditor : ui.Widget {
         at := self._hover_at
         if at == null and m != null { at = Pos(m.line, m.col) }
         if at == null { return }
-        line_y := self.y + (self.row_of(at.line) - self.top) * lh
-        text_x := self.x + self._gutter_w() + 4
-        x := text_x + self._col_x(self._vcol(at.line, at.col)) - self.scroll_x - pad
+        line_y := self.screen_y(at)
+        x := self.screen_x(at.line, at.col) - pad
         if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
         if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
         y := line_y - h - 2
@@ -3007,6 +3162,30 @@ struct CodeEditor : ui.Widget {
 
     // Up / down keep the column they started from (across short lines).
     define _vertical(self, lines: Int, keep: Bool) -> void {
+        if self._wrapping() {
+            // (by the rows shown: a long line is several; the goal: a column within the row)
+            here := self._row_piece(self.row_of_pos(self.cursor))
+            start := here != null ? self._vcol(self.cursor.line, Int(here[1])) : 0
+            want := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col) - start
+            row := self.row_of_pos(self.cursor) + lines
+            if row < 0 {
+                self.move_to(Pos(0, 0), keep)
+            } elif row >= self.row_count() {
+                self.move_to(self.buffer.end(), keep)
+            } else {
+                e := self._row_piece(row)
+                ln: Int = e[0]
+                a: Int = e[1]
+                b: Int = e[2]
+                col := self._col_at_vcol(ln, self._vcol(ln, a) + want)
+                most := Bool(e[4]) ? b : (b > a ? b - 1 : a)
+                if col > most { col = most }
+                if col < a { col = a }
+                self.move_to(Pos(ln, col), keep)
+            }
+            self._goal_col = want
+            return
+        }
         goal := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col)
         target := self.cursor.line + lines
         if self.folds.length() > 0 {
@@ -3144,7 +3323,7 @@ struct CodeEditor : ui.Widget {
     // A folded line's "⋯" after its text (a click there unfolds): [x, w].
     define _fold_dots(self, i: Int) -> List {
         cw := self._char_w()
-        x := self.x + self._gutter_w() + 4 + self._col_x(self._vcol(i, self.buffer.line(i).length())) - self.scroll_x + cw / 2
+        x := self.screen_x(i, self.buffer.line(i).length()) + cw / 2
         return [x, cw * 2 + cw / 2]
     }
 
@@ -3193,21 +3372,25 @@ struct CodeEditor : ui.Widget {
 
     --- The text position under the point (px, py). ---
     define pos_at(self, px: Int, py: Int) -> Pos {
-        line := self._line_of_row(self.top + (py - self.y) / self._line_h())
-        if line < 0 { line = 0 }
+        at := self._at_point(px, py, true)
+        line: Int = at[0]
+        if line < 0 { return Pos(0, 0) }
         if line >= self.buffer.line_count() { return self.buffer.end() }
-        x := px - self.x - self._gutter_w() - 4 + self.scroll_x
-        vcol := Int(Double(x) / self._char_wf() + 0.5)
-        return Pos(line, self._col_at_vcol(line, vcol < 0 ? 0 : vcol))
+        col: Int = at[1]
+        return Pos(line, col < 0 ? 0 : col)
     }
 
     define _scroll_to_cursor(self) -> void {
         self._reveal(self.cursor.line)                     // (a folded block the cursor went into opens)
         rows := self._rows_visible()
-        row := self.row_of(self.cursor.line)
+        row := self.row_of_pos(self.cursor)
         if row < self.top { self.top = row }
         if row >= self.top + rows { self.top = row - rows + 1 }
         if self.top < 0 { self.top = 0 }
+        if self._wrapping() {
+            self.scroll_x = 0                              // (nothing to scroll sideways: it wraps)
+            return
+        }
         text_w := self.width - self._gutter_w() - 8
         x := self._col_x(self._vcol(self.cursor.line, self.cursor.col))
         if x < self.scroll_x { self.scroll_x = x }
@@ -3270,10 +3453,22 @@ struct CodeEditor : ui.Widget {
         while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) < first { bi = bi + 1 }
         hi := 0
         while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) < first { hi = hi + 1 }
+        // Wrapping: a row is a piece of its line — drawn as the line shifted
+        // left (scroll_x: the piece's start) and clipped to the piece; the
+        // line's marks, matches... again on each of its rows (their indexes kept).
+        wrapping := self._wrapping()
+        if wrapping { self._layout() }
+        keep_sx := self.scroll_x
+        saved := [0, 0, 0, 0, 0]
         while r < rows {
             y := self.y + r * lh
             i := self.top + r
-            if self.spacers.length() > 0 or self._hidden.length() > 0 {   // (the rows aren't the lines)
+            seg: List = null
+            if wrapping {
+                seg = self._row_piece(i)
+                if seg == null { break }
+                i = Int(seg[0])
+            } elif self.spacers.length() > 0 or self._hidden.length() > 0 {   // (the rows aren't the lines)
                 lr := self.line_at_row(i)
                 i = lr[0]
                 if Bool(lr[1]) {
@@ -3284,6 +3479,20 @@ struct CodeEditor : ui.Widget {
             }
             if i >= self.buffer.line_count() { break }
             line := self.buffer.line(i)
+            first_row := seg == null or Bool(seg[3])
+            last_row := seg == null or Bool(seg[4])
+            if wrapping {
+                if first_row {
+                    saved = [bi, ci, hi, mi, ki]
+                } else {
+                    bi = saved[0]
+                    ci = saved[1]
+                    hi = saved[2]
+                    mi = saved[3]
+                    ki = saved[4]
+                }
+                self.scroll_x = self._col_x(self._vcol(i, Int(seg[1])))
+            }
             colored := false
             while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) <= i {
                 lc: List = self.line_colors[bi]
@@ -3296,19 +3505,27 @@ struct CodeEditor : ui.Widget {
             }
             while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) <= i {
                 ch: List = self.line_changes[ci]
-                if Int(ch[0]) == i { self._change_bar(win, String(ch[1]), self.x + gw - 5, y, lh) }
+                if Int(ch[0]) == i and first_row { self._change_bar(win, String(ch[1]), self.x + gw - 5, y, lh) }
                 ci = ci + 1
             }
             if i == self.cursor.line and not has_sel and self.focused and not colored {
                 win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
             }
-            if self.line_numbers {
+            if self.line_numbers and first_row {
                 num := String(i + 1)
                 num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
                 self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
             }
-            if fold_starts != null { self._draw_fold_arrow(win, i, y, lh, fold_starts) }
-            win.clip(self.x + gw, self.y, self.width - gw, self.height)
+            if fold_starts != null and first_row { self._draw_fold_arrow(win, i, y, lh, fold_starts) }
+            if wrapping {
+                // (this row's piece only: the next piece's text isn't drawn after it)
+                end_x := last_row ? self.x + self.width : text_x + self._col_x(self._vcol(i, Int(seg[2]))) - self.scroll_x
+                // (broken after a space: half a cell less — the next piece's first glyph can lean into the edge)
+                if not last_row and Int(seg[2]) > 0 and line[Int(seg[2]) - 1] == " " { end_x = end_x - cw / 2 }
+                win.clip(self.x + gw, y, end_x - (self.x + gw), lh)
+            } else {
+                win.clip(self.x + gw, self.y, self.width - gw, self.height)
+            }
             while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) <= i {
                 hl: List = self.highlights[hi]
                 if Int(hl[0]) == i {
@@ -3376,7 +3593,7 @@ struct CodeEditor : ui.Widget {
                     win.rect(text_x + self._col_x(self._vcol(i, sl.cursor.col)) - self.scroll_x, y, 2, lh, self._color("cursor"))
                 }
             }
-            if self.folds.length() > 0 and self.folded_at(i) { self._draw_fold_dots(win, i, y, lh) }
+            if self.folds.length() > 0 and last_row and self.folded_at(i) { self._draw_fold_dots(win, i, y, lh) }
             if i == self.cursor.line and caret_on {
                 cx := text_x + self._col_x(self._vcol(i, self.cursor.col)) - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
@@ -3384,6 +3601,7 @@ struct CodeEditor : ui.Widget {
             win.clip(self.x, self.y, self.width, self.height)
             r = r + 1
         }
+        self.scroll_x = keep_sx
         win.unclip()
         self._rows = self._rows_visible()
         if self._finding() { self.find_bar.draw(win, t) }
@@ -4033,4 +4251,36 @@ define _add_range(found: Map, starts: List, start: Int, end: Int) -> void {
     if found.has(k) { return }
     found.set(k, end)
     starts.append(start)
+}
+
+// `text` split for word wrap: [start, end] columns of each piece, each at
+// most `cols` wide (tabs to `tab`'s stops) — broken after the last space
+// that fits, else (one long word) where it fills the row.
+define _pieces(text: String, cols: Int, tab: Int) -> List {
+    n := text.length()
+    if n <= cols and not text.contains("\t") { return [[0, n]] }
+    v := [0]
+    w := 0
+    for k: Int in 0..n {
+        w = text[k] == "\t" ? w + tab - (w % tab) : w + 1
+        v.append(w)
+    }
+    if w <= cols { return [[0, n]] }
+    out := []
+    a := 0
+    while a < n {
+        b := a
+        while b < n and Int(v[b + 1]) - Int(v[a]) <= cols { b = b + 1 }
+        if b >= n {
+            out.append([a, n])
+            break
+        }
+        k := b
+        while k > a and text[k - 1] != " " { k = k - 1 }
+        if k > a { b = k }
+        if b == a { b = a + 1 }
+        out.append([a, b])
+        a = b
+    }
+    return out
 }
