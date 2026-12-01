@@ -558,6 +558,9 @@ struct CodeEditor : ui.Widget {
     folding: Bool            // the gutter's fold arrows (false: none, and no folding)
     line_numbers: Bool       // the gutter's line numbers (false: the fold arrows and change bars only)
     wrap: Bool               // long lines wrap at the editor's width (word wrap; not in a diff: spacers)
+    breakpoints: List        // the lines with a breakpoint (red dots at the gutter's left; they move with edits), sorted
+    stopped_line: Int        // the line a debugged program is paused at (a yellow arrow and band; -1: none)
+    on_breakpoint: Callable  // on_breakpoint(editor, line): the gutter's left edge clicked (toggle one there)
     _wrows: List             // wrapping: the rows shown — [line, start col, end col, first of its line, last of its line]
     _wfirst: List            // wrapping: each line's first row (a folded line: its fold's line's)
     _wkey: String            // what _wrows were laid out for (the text's version, the width, the folds)
@@ -669,6 +672,9 @@ struct CodeEditor : ui.Widget {
         self.folding = true
         self.line_numbers = true
         self.wrap = false
+        self.breakpoints = []
+        self.stopped_line = -1
+        self.on_breakpoint = null
         self._wrows = []
         self._wfirst = []
         self._wkey = ""
@@ -759,6 +765,7 @@ struct CodeEditor : ui.Widget {
         t.tab_size = self.tab_size
         t.line_numbers = self.line_numbers
         t.wrap = self.wrap
+        for b in self.breakpoints { t.breakpoints.append(b) }
         t.whitespace = self.whitespace
         t.folding = self.folding
         t.set_language(self.language)
@@ -1880,6 +1887,57 @@ struct CodeEditor : ui.Widget {
         return true
     }
 
+    --- Set the lines with a breakpoint (a debugger's: drawn as red dots, moved with edits). ---
+    define set_breakpoints(self, lines: List) -> void {
+        out := []
+        for x in lines {
+            n := Int(x)
+            if out.count(n) == 0 { out.append(n) }
+        }
+        out.sort(fn(a, b) { return Int(a) - Int(b) })
+        self.breakpoints = out
+    }
+
+    --- A breakpoint at `line` (or none any more): true if there's one now. ---
+    define toggle_breakpoint(self, line: Int) -> Bool {
+        kept := []
+        had := false
+        for x in self.breakpoints {
+            if Int(x) == line { had = true } else { kept.append(x) }
+        }
+        if not had { kept.append(line) }
+        self.set_breakpoints(kept)
+        return not had
+    }
+
+    --- The line a debugged program is paused at (-1: none): marked, and shown. ---
+    define set_stopped(self, line: Int) -> void {
+        self.stopped_line = line
+        if line >= 0 and line < self.buffer.line_count() {
+            self._reveal(line)
+            rows := self._rows_visible()
+            row := self.row_of(line)
+            if row < self.top or row >= self.top + rows { self.top = _max(0, row - rows / 3) }
+        }
+    }
+
+    // Lines added or taken out at `d`: the breakpoints after it move (one in
+    // the lines taken out: on `d`).
+    define _shift_breakpoints(self, d: Int, delta: Int) -> void {
+        if self.breakpoints.length() == 0 { return }
+        out := []
+        for x in self.breakpoints {
+            b := Int(x)
+            if b > d {
+                b = b + delta
+                if b < d { b = d }
+            }
+            if out.count(b) == 0 { out.append(b) }
+        }
+        self.breakpoints = out
+        if self.stopped_line > d { self.stopped_line = _max(d, self.stopped_line + delta) }
+    }
+
     --- The gutter's arrow: the block starting at `line` folded, or unfolded. ---
     define toggle_fold(self, line: Int) -> Bool {
         if self.folded_at(line) {
@@ -2855,6 +2913,7 @@ struct CodeEditor : ui.Widget {
         self._line_count = n
         if delta == 0 or d < 0 { return }
         self.spacers = _shift_lines(self.spacers, d, delta, true)
+        self._shift_breakpoints(d, delta)
         self.line_colors = _shift_lines(self.line_colors, d, delta, false)
         self.highlights = _shift_lines(self.highlights, d, delta, false)
         if self.line_changes.length() > 0 {
@@ -3320,6 +3379,32 @@ struct CodeEditor : ui.Widget {
         }
     }
 
+    // A breakpoint's red dot (a faint one where the mouse could put one) and
+    // the paused line's yellow arrow, at the gutter's left edge.
+    define _draw_debug_marks(self, win: window.Window, i: Int, y: Int, lh: Int) -> void {
+        cw := self._char_w()
+        cx := Double(self.x) + Double(cw) * 0.9
+        cy := Double(y) + Double(lh) / 2.0
+        r := Double(_max(3, lh / 4))
+        has := self.breakpoints.count(i) > 0
+        if has {
+            win.smooth_circle(cx, cy, r, self._find_color("breakpoint", "#e51400"))
+        } elif self.on_breakpoint != null and self.hovered and self._mx < self.x + 2 * cw and
+              self._my >= y and self._my < y + lh {
+            win.smooth_circle(cx, cy, r, ui.mix(self._find_color("breakpoint", "#e51400"), self._color("gutter"), 55))
+        }
+        if i == self.stopped_line {
+            ink := self._find_color("debug_arrow", "#ffcc00")
+            h := Int(r) + 1
+            x0 := Int(cx) - h
+            for k: Int in 0..(2 * h + 1) {
+                dy := k - h
+                w := h - (dy < 0 ? -dy : dy)
+                win.rect(x0, Int(cy) + dy, w * 2 + 1, 1, ink)
+            }
+        }
+    }
+
     // A folded line's "⋯" after its text (a click there unfolds): [x, w].
     define _fold_dots(self, i: Int) -> List {
         cw := self._char_w()
@@ -3508,9 +3593,12 @@ struct CodeEditor : ui.Widget {
                 if Int(ch[0]) == i and first_row { self._change_bar(win, String(ch[1]), self.x + gw - 5, y, lh) }
                 ci = ci + 1
             }
-            if i == self.cursor.line and not has_sel and self.focused and not colored {
+            if i == self.stopped_line {
+                win.rect(self.x + gw, y, self.width - gw, lh, self._find_color("debug_line", "#4b4b18"))
+            } elif i == self.cursor.line and not has_sel and self.focused and not colored {
                 win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
             }
+            if first_row { self._draw_debug_marks(win, i, y, lh) }
             if self.line_numbers and first_row {
                 num := String(i + 1)
                 num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
@@ -3779,6 +3867,13 @@ struct CodeEditor : ui.Widget {
 
     // A click on a fold arrow (the gutter's right) or a folded line's ⋯: folded / unfolded.
     define _fold_click(self, px: Int, py: Int) -> Bool {
+        if self.on_breakpoint != null and px < self.x + 2 * self._char_w() {
+            line := self._line_of_row(self.top + (py - self.y) / self._line_h())
+            if line >= 0 and line < self.buffer.line_count() {
+                self.on_breakpoint(self, line)
+                return true
+            }
+        }
         if not self.folding { return false }
         line := self._line_of_row(self.top + (py - self.y) / self._line_h())
         if line < 0 or line >= self.buffer.line_count() { return false }

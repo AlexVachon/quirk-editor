@@ -1393,3 +1393,40 @@ define test_wrap_with_folds() -> void {
     test.assert_eq(ed.row_count(), before)
     app.close()
 }
+
+// Breakpoints: red dots at the gutter's left (a click there: on_breakpoint),
+// moved with the lines; the paused line's band and arrow.
+define test_breakpoints_and_stopped_line() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\nb\nc\nd\ne\n")
+    app := new_app(ed)
+    lh := ed._line_h()
+    test.assert_true(ed.toggle_breakpoint(3))
+    test.assert_true(ed.toggle_breakpoint(1))
+    test.assert_eq(ed.breakpoints, [1, 3])
+    test.assert_false(ed.toggle_breakpoint(1))
+    test.assert_eq(ed.breakpoints, [3])
+    // Two lines added above: on line 5 now.
+    ed.move_to(P(0, 0))
+    ed.insert("x\ny\n")
+    test.assert_eq(ed.breakpoints, [5])
+    // A click at the gutter's left edge: the hook, with its line.
+    got := []
+    ed.on_breakpoint = fn(e, line) { got.append(line) }
+    ev := window.Event("mouse_down")
+    ev.button = 1
+    ev.clicks = 1
+    ev.x = ed.x + 4
+    ev.y = ed.y + 2 * lh + lh / 2
+    app.dispatch(ev)
+    test.assert_eq(got, [2])
+    // Drawn: the dot red, the paused line's band.
+    ed.set_stopped(4)
+    app.draw()
+    red := window.hex("#e51400") % 16777216
+    cx := ed.x + Int(Double(ed._char_w()) * 0.9)
+    test.assert_eq(app.win.pixel(cx, ed.y + 5 * lh + lh / 2), red)
+    test.assert_eq(app.win.pixel(ed.x + ed.width - 4, ed.y + 4 * lh + lh / 2), window.hex("#4b4b18") % 16777216)
+    ed.set_stopped(-1)
+    app.close()
+}
