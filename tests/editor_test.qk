@@ -1118,3 +1118,122 @@ define test_twin_follows() -> void {
     a.follow(b.last_dirty)
     test.assert_eq(a.text(), "zero\none\ntwo\nthree\n")
 }
+
+// Folding: the blocks found (indentation, comment runs, doc blocks); folded
+// lines hidden from the rows; the cursor over a folded block; opened when
+// the cursor goes in; folds move with edits; the gutter's arrow, the ⋯.
+_FOLD_TEXT := "// one\n// two\nstruct S {\n    a: Int\n\n    define f(self) -> void {\n        print(1)\n        print(2)\n    }\n\n    define g(self) -> void {\n        print(3)\n    }\n}\n---\nDoc.\n---\ndefine main() -> void {\n}\n"
+
+define test_fold_ranges() -> void {
+    ed := editor.CodeEditor(_FOLD_TEXT, syntax.quirk())
+    // (a } under a block stays shown: struct S's lines 3-12, f's 6-7, g's 11)
+    test.assert_eq(String(ed.fold_ranges()), String([[0, 1], [2, 12], [5, 7], [10, 11], [14, 16]]))
+}
+
+define test_fold_rows_and_cursor() -> void {
+    ed := editor.CodeEditor(_FOLD_TEXT, syntax.quirk())
+    n := ed.buffer.line_count()
+    test.assert_eq(ed.row_count(), n)
+    // Ctrl+Shift+[ in f's body: f folds (lines 6-7 hidden).
+    ed.move_to(P(6, 4))
+    test.assert_true(ed.fold())
+    test.assert_true(ed.cursor.same(P(5, 4)))                   // (hidden: to the block's line)
+    test.assert_eq(ed.row_count(), n - 2)
+    test.assert_true(ed.hidden(6) and ed.hidden(7) and not ed.hidden(8))
+    test.assert_eq(ed.row_of(8), 6)
+    test.assert_eq(ed._line_of_row(6), 8)
+    test.assert_eq(ed.row_of(7), 5)                             // (hidden: its fold's line)
+    // Again: the block around it (struct S).
+    test.assert_true(ed.fold())
+    test.assert_eq(ed.row_count(), n - 10)
+    test.assert_eq(ed._line_of_row(3), 13)                      // (S's closing brace)
+    // Down from S's line: its closing brace; Up: back.
+    ed.move_to(P(2, 0))
+    ed._vertical(1, false)
+    test.assert_eq(ed.cursor.line, 13)
+    ed._vertical(-1, false)
+    test.assert_eq(ed.cursor.line, 2)
+    // Right at the end of S's line: past the block; Left: back to its end.
+    ed.move_to(P(2, 10))
+    ed.move_to(ed._right(false))
+    test.assert_true(ed.cursor.same(P(13, 0)))
+    ed.move_to(ed._left(false))
+    test.assert_true(ed.cursor.same(P(2, 10)))
+    // Unfold at S: S opens, f still folded inside it.
+    test.assert_true(ed.unfold())
+    test.assert_eq(ed.row_count(), n - 2)
+    // The cursor going into f (Go to Line, a search): f opens.
+    ed.move_to(P(7, 0))
+    test.assert_eq(ed.folds.length(), 0)
+    test.assert_eq(ed.row_count(), n)
+    // All, level 2 (f and g), none.
+    ed.fold_all()
+    test.assert_eq(ed.folds.length(), 5)
+    ed.unfold_all()
+    ed.fold_level(2)
+    test.assert_eq(String(ed.folds), String([[5, 7], [10, 11]]))
+    ed.unfold_all()
+    test.assert_eq(ed.row_count(), n)
+}
+
+define test_folds_follow_edits() -> void {
+    ed := editor.CodeEditor(_FOLD_TEXT, syntax.quirk())
+    ed.toggle_fold(10)                                          // g
+    test.assert_true(ed.folded_at(10))
+    // Two lines added at the top: g's fold two lines down.
+    ed.move_to(P(0, 0))
+    ed.insert("// a\n// b\n")
+    test.assert_true(ed.folded_at(12) and ed.hidden(13))
+    // A line added in f (above g, still a block): moves it one more.
+    ed.move_to(P(8, 0))
+    ed.insert("        print(9)\n")
+    test.assert_eq(String(ed.folds), String([[13, 14]]))
+    // g's body unindented (not a block any more): the fold opens.
+    ed.select(P(14, 0), P(14, 8))
+    ed.delete_selection()
+    test.assert_eq(ed.folds.length(), 0)
+    // A new text: none folded.
+    ed.toggle_fold(2)
+    ed.set_text("x\n")
+    test.assert_eq(ed.folds.length(), 0)
+}
+
+define test_fold_gutter_and_dots() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor(_FOLD_TEXT, syntax.quirk())
+    app := new_app(ed)
+    lh := ed._line_h()
+    app.draw()
+    gw := ed._gutter_w()
+    // A click on line 5's arrow (the gutter's right): f folds.
+    e := window.Event("mouse_down")
+    e.button = 1
+    e.clicks = 1
+    e.x = ed.x + gw - ed._fold_w() / 2 - 4
+    e.y = ed.y + 5 * lh + lh / 2
+    app.dispatch(e)
+    test.assert_true(ed.folded_at(5))
+    app.draw()
+    // Its ⋯ after the line: clicked, it opens.
+    box := ed._fold_dots(5)
+    e.x = Int(box[0]) + 3
+    app.dispatch(e)
+    test.assert_false(ed.folded_at(5))
+    // A click on the text isn't one on the ⋯: no folding.
+    e.x = ed.x + gw + 10
+    e.y = ed.y + 2 * lh + lh / 2
+    app.dispatch(e)
+    test.assert_eq(ed.folds.length(), 0)
+    test.assert_eq(ed.cursor.line, 2)
+    // Folded lines aren't drawn: line 6 painted red, folded, no red on its row (line 8 drawn there).
+    red := window.hex("#c01010")
+    ed.set_line_colors([[6, red]])
+    app.draw()
+    test.assert_eq(app.win.pixel(ed.x + ed.width - 4, ed.y + 6 * lh + lh / 2), red % 16777216)
+    ed.toggle_fold(5)
+    app.draw()
+    for r: Int in 0..12 {
+        test.assert_true(app.win.pixel(ed.x + ed.width - 4, ed.y + r * lh + lh / 2) != red % 16777216, "row " + String(r))
+    }
+    app.close()
+}

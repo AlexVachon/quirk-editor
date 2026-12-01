@@ -554,6 +554,9 @@ struct CodeEditor : ui.Widget {
     marks: List              // the Marks shown (diagnostics), by line
     line_changes: List       // [line, kind] lists: the gutter's change bars (kind "added", "modified", "deleted"), by line
     spacers: List            // [line, rows]: blank rows drawn above a line (a diff's padding, not text); by line
+    folds: List              // [start, end]: the blocks folded — lines start+1..end hidden, start shown with ⋯; by start
+    folding: Bool            // the gutter's fold arrows (false: none, and no folding)
+    _hidden: List            // the folds' hidden lines, merged: [first, last] each, by first
     line_colors: List        // [line, colour]: a line's background (a diff's added / removed lines); by line
     highlights: List         // [line, start col, end col, colour]: ranges painted behind the text (changed words)
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
@@ -648,6 +651,9 @@ struct CodeEditor : ui.Widget {
         self.marks = []
         self.line_changes = []
         self.spacers = []
+        self.folds = []
+        self.folding = true
+        self._hidden = []
         self.line_colors = []
         self.highlights = []
         self.extra = []
@@ -696,9 +702,13 @@ struct CodeEditor : ui.Widget {
         self.highlighter.reset()
         self.line_changes = []
         self.spacers = []
+        self.folds = []
+        self._hidden = []
         self.line_colors = []
         self.highlights = []
         self.spacers = []
+        self.folds = []
+        self._hidden = []
         self.line_colors = []
         self.highlights = []
         self._line_count = self.buffer.line_count()
@@ -746,6 +756,7 @@ struct CodeEditor : ui.Widget {
     ---
     define follow(self, dirty: Int) -> void {
         if dirty >= 0 { self.highlighter.changed(dirty) } else { self.highlighter.reset() }
+        self._fix_folds(dirty, self.buffer.line_count() - self._line_count)
         self._shift_marks(dirty >= 0 ? dirty : 0)
         self._line_count = self.buffer.line_count()
         self.cursor = self.buffer.clamp(self.cursor)
@@ -1139,6 +1150,7 @@ struct CodeEditor : ui.Widget {
         self.last_dirty = d
         if d >= 0 { self.highlighter.changed(d) }
         if self.search_text != "" { self._find_all() }
+        self._fix_folds(d, self.buffer.line_count() - self._line_count)
         self._shift_marks(d)
         self._hover_at = null
         self._hover_text = ""
@@ -1486,9 +1498,13 @@ struct CodeEditor : ui.Widget {
         self.highlights = _by_line(ranges)
     }
 
-    --- The rows of the view: the lines and the spacer rows. ---
+    --- The rows of the view: the lines (but the folded ones) and the spacer rows. ---
     define row_count(self) -> Int {
         n := self.buffer.line_count()
+        for x in self._hidden {
+            h: List = x
+            n = n - (Int(h[1]) - Int(h[0]) + 1)
+        }
         for x in self.spacers {
             sp: List = x
             n = n + Int(sp[1])
@@ -1496,9 +1512,11 @@ struct CodeEditor : ui.Widget {
         return n
     }
 
-    --- The row line `line` is drawn on (its spacers above it: before). ---
+    --- The row line `line` is drawn on (its spacers above it: before; a folded line: its fold's first line's). ---
     define row_of(self, line: Int) -> Int {
-        row := line
+        shown := self.shown_line(line)
+        row := self._visible_index(shown)
+        line = shown
         for x in self.spacers {
             sp: List = x
             if Int(sp[0]) > line { break }
@@ -1517,12 +1535,341 @@ struct CodeEditor : ui.Widget {
             sp: List = x
             l: Int = sp[0]
             n: Int = sp[1]
-            first := l + above                       // (its first spacer row)
-            if row < first { return [row - above, false] }
+            first := self._visible_index(l) + above  // (its first spacer row)
+            if row < first { return [self._line_of_visible(row - above), false] }
             if row < first + n { return [l, true] }
             above = above + n
         }
-        return [row - above, false]
+        return [self._line_of_visible(row - above), false]
+    }
+
+    // How many lines before `line` are shown (its place among them).
+    define _visible_index(self, line: Int) -> Int {
+        v := line
+        for x in self._hidden {
+            h: List = x
+            a: Int = h[0]
+            b: Int = h[1]
+            if a >= line { break }
+            v = v - ((b < line ? b : line - 1) - a + 1)
+        }
+        return v
+    }
+
+    // The line that is shown `v`th (past the end: a line >= line_count()).
+    define _line_of_visible(self, v: Int) -> Int {
+        line := v
+        for x in self._hidden {
+            h: List = x
+            a: Int = h[0]
+            if a > line { break }
+            line = line + (Int(h[1]) - a + 1)
+        }
+        return line
+    }
+
+    // ----- folding -----
+
+    --- `line` is hidden (inside a folded block). ---
+    define hidden(self, line: Int) -> Bool {
+        for x in self._hidden {
+            h: List = x
+            if line < Int(h[0]) { return false }
+            if line <= Int(h[1]) { return true }
+        }
+        return false
+    }
+
+    --- `line`, or (hidden) the line its fold shows instead: the first line of the outermost fold hiding it. ---
+    define shown_line(self, line: Int) -> Int {
+        for x in self._hidden {
+            h: List = x
+            if line < Int(h[0]) { return line }
+            if line <= Int(h[1]) { return Int(h[0]) - 1 }
+        }
+        return line
+    }
+
+    ---
+    The blocks that can fold: [start, end] each, by start — the lines
+    after a line indented deeper (to the last of them: a `}` under it
+    stays), a run of comment lines, a doc block (three dashes to three dashes).
+    ---
+    define fold_ranges(self) -> List {
+        lines := self.buffer.lines
+        n := lines.length()
+        found := {}
+        starts := []
+        // Indentation: a stack of [line, indent]; a line as deep or less closes them.
+        stack := []
+        last := -1                                        // the last line with text
+        for i: Int in 0..n {
+            line: String = lines[i]
+            if line.trim() == "" { continue }
+            d := _indent_width(line, self.tab_size)
+            while stack.length() > 0 {
+                top: List = stack[stack.length() - 1]
+                if Int(top[1]) < d { break }
+                stack.pop()
+                st: Int = top[0]
+                if last > st { _add_range(found, starts, st, last) }
+            }
+            stack.append([i, d])
+            last = i
+        }
+        while stack.length() > 0 {
+            top: List = stack.pop()
+            st: Int = top[0]
+            if last > st { _add_range(found, starts, st, last) }
+        }
+        // Comment runs and --- blocks.
+        mark := self.language != null ? self.language.line_comment() : ""
+        i := 0
+        while i < n {
+            t := String(lines[i]).trim()
+            if t == "---" {
+                j := i + 1
+                while j < n and String(lines[j]).trim() != "---" { j = j + 1 }
+                if j < n and j > i { _add_range(found, starts, i, j) }
+                i = j + 1
+                continue
+            }
+            if mark != "" and t.startswith(mark) {
+                j := i
+                while j + 1 < n and String(lines[j + 1]).trim().startswith(mark) { j = j + 1 }
+                if j > i { _add_range(found, starts, i, j) }
+                i = j + 1
+                continue
+            }
+            i = i + 1
+        }
+        starts.sort(fn(a, b) { return Int(a) - Int(b) })
+        out := []
+        for x in starts { out.append([Int(x), Int(found.get(String(x)))]) }
+        return out
+    }
+
+    --- The block that folds at `line` (its first line), null if none. ---
+    define fold_range_at(self, line: Int) -> List {
+        for x in self.fold_ranges() {
+            r: List = x
+            if Int(r[0]) == line { return r }
+        }
+        return null
+    }
+
+    --- `line` starts a folded block. ---
+    define folded_at(self, line: Int) -> Bool {
+        for x in self.folds {
+            f: List = x
+            if Int(f[0]) == line { return true }
+        }
+        return false
+    }
+
+    ---
+    Fold the innermost block around `line` (-1: the cursor's) that isn't
+    folded yet (Ctrl+Shift+[; again: the one around it). The cursor, if
+    it's hidden then, goes to the block's first line.
+    ---
+    define fold(self, line: Int = -1) -> Bool {
+        if not self._can_fold() { return false }
+        at := line >= 0 ? line : self.cursor.line
+        best: List = null
+        for x in self.fold_ranges() {
+            r: List = x
+            if Int(r[0]) <= at and at <= Int(r[1]) and not self.folded_at(Int(r[0])) { best = r }
+        }
+        if best == null { return false }
+        self._set_folds(self.folds, [best])
+        return true
+    }
+
+    --- Unfold the innermost folded block around `line` (-1: the cursor's) (Ctrl+Shift+]). ---
+    define unfold(self, line: Int = -1) -> Bool {
+        at := line >= 0 ? line : self.cursor.line
+        best := -1
+        i := 0
+        for x in self.folds {
+            f: List = x
+            if Int(f[0]) <= at and at <= Int(f[1]) { best = i }
+            i = i + 1
+        }
+        if best < 0 { return false }
+        kept := []
+        i = 0
+        for x in self.folds {
+            if i != best { kept.append(x) }
+            i = i + 1
+        }
+        self._set_folds(kept, [])
+        return true
+    }
+
+    --- The gutter's arrow: the block starting at `line` folded, or unfolded. ---
+    define toggle_fold(self, line: Int) -> Bool {
+        if self.folded_at(line) {
+            kept := []
+            for x in self.folds {
+                f: List = x
+                if Int(f[0]) != line { kept.append(f) }
+            }
+            self._set_folds(kept, [])
+            return true
+        }
+        if not self._can_fold() { return false }
+        r := self.fold_range_at(line)
+        if r == null { return false }
+        self._set_folds(self.folds, [r])
+        return true
+    }
+
+    --- Fold every block (an outer one unfolded: the ones inside it still folded). ---
+    define fold_all(self) -> void {
+        if not self._can_fold() { return }
+        self._set_folds([], self.fold_ranges())
+    }
+
+    --- Unfold every block. ---
+    define unfold_all(self) -> void {
+        self._set_folds([], [])
+    }
+
+    --- Fold the blocks `level` deep (1: the outermost; 2: the ones inside those — a struct's methods). ---
+    define fold_level(self, level: Int) -> void {
+        if not self._can_fold() { return }
+        ranges := self.fold_ranges()
+        picked := []
+        open := []                                        // the ranges around the one looked at
+        for x in ranges {
+            r: List = x
+            kept := []
+            for y in open {
+                o: List = y
+                if Int(o[1]) >= Int(r[0]) { kept.append(o) }
+            }
+            open = kept
+            if open.length() + 1 == level { picked.append(r) }
+            open.append(r)
+        }
+        self._set_folds(self.folds, picked)
+    }
+
+    // (a diff's spacers and folding don't mix)
+    define _can_fold(self) -> Bool {
+        return self.folding and self.spacers.length() == 0
+    }
+
+    // The folds are `kept` and `more` (sorted, once each); the hidden lines
+    // again; the first line shown stays first; a hidden cursor to its fold's line.
+    define _set_folds(self, kept: List, more: List) -> void {
+        top_line := self._line_of_row(self.top)
+        seen := {}
+        all := []
+        for x in kept { all.append(x) }
+        for x in more { all.append(x) }
+        out := []
+        for x in all {
+            f: List = x
+            k := String(f[0])
+            if seen.has(k) { continue }
+            seen.set(k, true)
+            out.append([Int(f[0]), Int(f[1])])
+        }
+        out.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            return Int(x[0]) - Int(y[0])
+        })
+        self.folds = out
+        self._hidden_again()
+        if self.hidden(self.cursor.line) {
+            l := self.shown_line(self.cursor.line)
+            self.cursor = Pos(l, _min(self.cursor.col, self.buffer.line(l).length()))
+            self.anchor = self.cursor.copy()
+            self.extra = []
+        }
+        if self.hidden(self.anchor.line) { self.anchor = self.cursor.copy() }
+        self.top = self.row_of(top_line)
+        most := self.row_count() - 1
+        if self.top > most { self.top = most > 0 ? most : 0 }
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // The hidden lines from the folds: each fold's lines after its first, merged.
+    define _hidden_again(self) -> void {
+        out := []
+        for x in self.folds {
+            f: List = x
+            a := Int(f[0]) + 1
+            b: Int = f[1]
+            if b < a { continue }
+            if out.length() > 0 {
+                last: List = out[out.length() - 1]
+                if a <= Int(last[1]) + 1 {
+                    if b > Int(last[1]) { last[1] = b }
+                    continue
+                }
+            }
+            out.append([a, b])
+        }
+        self._hidden = out
+    }
+
+    // Line `line` is to be seen (the cursor went there: a search, Go to
+    // Line, an edit): the folds hiding it open.
+    define _reveal(self, line: Int) -> void {
+        if self.folds.length() == 0 or not self.hidden(line) { return }
+        kept := []
+        for x in self.folds {
+            f: List = x
+            if not (Int(f[0]) < line and line <= Int(f[1])) { kept.append(f) }
+        }
+        self.folds = kept
+        self._hidden_again()
+    }
+
+    // An edit at line `d` (-1: anywhere), `delta` lines more: the folds
+    // move with the text; one whose block isn't one any more opens.
+    define _fix_folds(self, d: Int, delta: Int) -> void {
+        if self.folds.length() == 0 { return }
+        moved := []
+        for x in self.folds {
+            f: List = x
+            a: Int = f[0]
+            b: Int = f[1]
+            if d >= 0 and delta != 0 {
+                if a > d {
+                    a = a + delta
+                    b = b + delta
+                } elif b >= d {
+                    b = b + delta
+                }
+            }
+            moved.append([a, b])
+        }
+        ranges := {}
+        for x in self.fold_ranges() {
+            r: List = x
+            ranges.set(String(r[0]), r[1])
+        }
+        kept := []
+        for x in moved {
+            f: List = x
+            k := String(f[0])
+            if ranges.has(k) { kept.append([Int(f[0]), Int(ranges.get(k))]) }
+        }
+        self.folds = kept
+        self._hidden_again()
+    }
+
+    // The line shown `by` rows from `line` (folded lines skipped; clamped to the text).
+    define _shown_step(self, line: Int, by: Int) -> Int {
+        row := self.row_of(line) + by
+        if row < 0 { row = 0 }
+        l := self._line_of_row(row)
+        if l >= self.buffer.line_count() { l = self.buffer.line_count() - 1 }
+        return l
     }
 
     // The line of row `row` (a spacer row: the line below it).
@@ -2529,7 +2876,10 @@ struct CodeEditor : ui.Widget {
     define _left(self, word: Bool) -> Pos {
         c := self.cursor
         if c.col > 0 { return Pos(c.line, word ? self._word_left(self.buffer.line(c.line), c.col) : c.col - 1) }
-        if c.line > 0 { return Pos(c.line - 1, self.buffer.line(c.line - 1).length()) }
+        if c.line > 0 {
+            l := self.folds.length() > 0 ? self._shown_step(c.line, -1) : c.line - 1     // (over a folded block)
+            return Pos(l, self.buffer.line(l).length())
+        }
         return c
     }
 
@@ -2537,7 +2887,13 @@ struct CodeEditor : ui.Widget {
         c := self.cursor
         line := self.buffer.line(c.line)
         if c.col < line.length() { return Pos(c.line, word ? self._word_right(line, c.col) : c.col + 1) }
-        if c.line + 1 < self.buffer.line_count() { return Pos(c.line + 1, 0) }
+        if c.line + 1 < self.buffer.line_count() {
+            if self.folds.length() > 0 {
+                l := self._shown_step(c.line, 1)
+                return l > c.line ? Pos(l, 0) : Pos(c.line, line.length())
+            }
+            return Pos(c.line + 1, 0)
+        }
         return c
     }
 
@@ -2545,6 +2901,17 @@ struct CodeEditor : ui.Widget {
     define _vertical(self, lines: Int, keep: Bool) -> void {
         goal := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col)
         target := self.cursor.line + lines
+        if self.folds.length() > 0 {
+            // (by the rows shown: a folded block is one)
+            row := self.row_of(self.cursor.line) + lines
+            if row < 0 {
+                target = -1
+            } elif row >= self.row_count() {
+                target = self.buffer.line_count()
+            } else {
+                target = self._line_of_row(row)
+            }
+        }
         if target < 0 {
             self.move_to(Pos(0, 0), keep)
         } elif target >= self.buffer.line_count() {
@@ -2592,7 +2959,51 @@ struct CodeEditor : ui.Widget {
     define _gutter_w(self) -> Int {
         digits := String(self.buffer.line_count()).length()
         if digits < 3 { digits = 3 }
-        return (digits + 3) * self._char_w()
+        return (digits + 3) * self._char_w() + self._fold_w()
+    }
+
+    // The fold arrows' column (at the gutter's right, before the change bars).
+    define _fold_w(self) -> Int {
+        return self.folding ? self._char_w() + self._char_w() / 2 : 0
+    }
+
+    // The fold arrow of line `i` at row y: "▸" folded (always shown), "▾" (the mouse in the gutter).
+    define _draw_fold_arrow(self, win: window.Window, i: Int, y: Int, lh: Int, starts: Map) -> void {
+        folded := self.folded_at(i)
+        if not folded and not (self.hovered and self._mx < self.x + self._gutter_w() and starts.has(String(i))) { return }
+        cw := self._char_w()
+        cx := self.x + self._gutter_w() - self._fold_w() / 2 - 4
+        cy := y + lh / 2
+        k := _max(2, cw / 3)
+        ink := self._color(folded ? "gutter_current" : "gutter_text")
+        for d in [0, 1] {
+            o := Int(d)
+            if folded {
+                win.line(cx - k / 2 + o, cy - k, cx + k / 2 + o, cy, ink)
+                win.line(cx + k / 2 + o, cy, cx - k / 2 + o, cy + k, ink)
+            } else {
+                win.line(cx - k, cy - k / 2 + o, cx, cy + k / 2 + o, ink)
+                win.line(cx, cy + k / 2 + o, cx + k, cy - k / 2 + o, ink)
+            }
+        }
+    }
+
+    // A folded line's "⋯" after its text (a click there unfolds): [x, w].
+    define _fold_dots(self, i: Int) -> List {
+        cw := self._char_w()
+        x := self.x + self._gutter_w() + 4 + self._col_x(self._vcol(i, self.buffer.line(i).length())) - self.scroll_x + cw / 2
+        return [x, cw * 2 + cw / 2]
+    }
+
+    define _draw_fold_dots(self, win: window.Window, i: Int, y: Int, lh: Int) -> void {
+        box := self._fold_dots(i)
+        x: Int = box[0]
+        w: Int = box[1]
+        win.rect(x, y + 2, w, lh - 4, self._find_color("fold_background", "#3a3d41"))
+        d := _max(2, self._char_w() / 4)
+        for j in [1, 2, 3] {
+            win.rect(x + w * Int(j) / 4 - d / 2, y + lh / 2 - d / 2, d, d, self._color("gutter_text"))
+        }
     }
 
     // The column on screen of character `col` of line `line` (tabs: to the next stop).
@@ -2638,6 +3049,7 @@ struct CodeEditor : ui.Widget {
     }
 
     define _scroll_to_cursor(self) -> void {
+        self._reveal(self.cursor.line)                     // (a folded block the cursor went into opens)
         rows := self._rows_visible()
         row := self.row_of(self.cursor.line)
         if row < self.top { self.top = row }
@@ -2687,6 +3099,17 @@ struct CodeEditor : ui.Widget {
         find_bg := self._find_color("find_match", "#623315")
         find_cur := self._find_color("find_current", "#9e6a03")
         win.clip(self.x, self.y, self.width, self.height)
+        // (the blocks that fold: their arrows, the mouse in the gutter; the folded ones' always)
+        fold_starts: Map = null
+        if self._can_fold() and (self.folds.length() > 0 or (self.hovered and self._mx < self.x + gw)) {
+            fold_starts = {}
+            if self.hovered and self._mx < self.x + gw {
+                for x in self.fold_ranges() {
+                    fr: List = x
+                    fold_starts.set(String(fr[0]), true)
+                }
+            }
+        }
         r := 0
         ci := 0
         while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) < first { ci = ci + 1 }
@@ -2697,7 +3120,7 @@ struct CodeEditor : ui.Widget {
         while r < rows {
             y := self.y + r * lh
             i := self.top + r
-            if self.spacers.length() > 0 {
+            if self.spacers.length() > 0 or self._hidden.length() > 0 {   // (the rows aren't the lines)
                 lr := self.line_at_row(i)
                 i = lr[0]
                 if Bool(lr[1]) {
@@ -2728,7 +3151,8 @@ struct CodeEditor : ui.Widget {
             }
             num := String(i + 1)
             num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
-            self._text(win, num, self.x + gw - (num.length() + 1) * cw, y + 1, num_color)
+            self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
+            if fold_starts != null { self._draw_fold_arrow(win, i, y, lh, fold_starts) }
             win.clip(self.x + gw, self.y, self.width - gw, self.height)
             while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) <= i {
                 hl: List = self.highlights[hi]
@@ -2796,6 +3220,7 @@ struct CodeEditor : ui.Widget {
                     win.rect(text_x + self._col_x(self._vcol(i, sl.cursor.col)) - self.scroll_x, y, 2, lh, self._color("cursor"))
                 }
             }
+            if self.folds.length() > 0 and self.folded_at(i) { self._draw_fold_dots(win, i, y, lh) }
             if i == self.cursor.line and caret_on {
                 cx := text_x + self._col_x(self._vcol(i, self.cursor.col)) - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
@@ -2930,6 +3355,7 @@ struct CodeEditor : ui.Widget {
                 return true
             }
         }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._fold_click(e.x, e.y) { return true }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
             p := self.pos_at(e.x, e.y)
             if e.alt and e.clicks <= 1 {
@@ -2967,6 +3393,25 @@ struct CodeEditor : ui.Widget {
                 self.scroll_by(-e.dy * 3)
             }
             return true
+        }
+        return false
+    }
+
+    // A click on a fold arrow (the gutter's right) or a folded line's ⋯: folded / unfolded.
+    define _fold_click(self, px: Int, py: Int) -> Bool {
+        if not self.folding { return false }
+        line := self._line_of_row(self.top + (py - self.y) / self._line_h())
+        if line < 0 or line >= self.buffer.line_count() { return false }
+        gw := self._gutter_w()
+        if px >= self.x + gw - self._fold_w() - 6 and px < self.x + gw {
+            return self.toggle_fold(line)
+        }
+        if self.folded_at(line) {
+            box := self._fold_dots(line)
+            if px >= Int(box[0]) and px < Int(box[0]) + Int(box[1]) {
+                self.toggle_fold(line)
+                return true
+            }
         }
         return false
     }
@@ -3403,3 +3848,27 @@ define _shift_lines(items: List, d: Int, delta: Int, keep_at_d: Bool) -> List {
     return out
 }
 
+
+// A line's indentation, a tab as `tab` columns.
+define _indent_width(line: String, tab: Int) -> Int {
+    w := 0
+    for i: Int in 0..line.length() {
+        c := line[i]
+        if c == " " {
+            w = w + 1
+        } elif c == "\t" {
+            w = w + tab - (w % tab)
+        } else {
+            return w
+        }
+    }
+    return w
+}
+
+// A fold range [start, end] (once per start: the first found, the indentation's).
+define _add_range(found: Map, starts: List, start: Int, end: Int) -> void {
+    k := String(start)
+    if found.has(k) { return }
+    found.set(k, end)
+    starts.append(start)
+}
