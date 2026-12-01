@@ -1089,3 +1089,32 @@ define test_read_only() -> void {
     app.close()
 }
 
+
+// A twin: the same text in another editor — an edit in one is in both; the
+// other follows (its marks move, its cursor stays in the text, its colours
+// redone), its own cursor and scroll; saved state shared to start with.
+define test_twin_follows() -> void {
+    a := editor.CodeEditor("one\ntwo\nthree\n")
+    a.set_marks([editor.Mark(2, 0, "on three")])
+    b := a.twin()
+    test.assert_true(b.buffer == a.buffer)
+    test.assert_eq(b.marks.length(), 1)
+    b.move_to(P(3, 0))
+    // A line added at the top through a: b's text, its mark one line down.
+    a.move_to(P(0, 0))
+    a.insert("zero\n")
+    b.follow(a.last_dirty)
+    test.assert_eq(b.text(), "zero\none\ntwo\nthree\n")
+    m: editor.Mark = b.marks[0]
+    test.assert_eq(m.line, 3)
+    // Lines taken out through a: b's cursor kept in the text.
+    a.select(P(1, 0), P(4, 0))
+    a.delete_selection()
+    b.follow(a.last_dirty)
+    test.assert_eq(b.text(), "zero\n")
+    test.assert_true(b.cursor.line <= 1)
+    // Undo through b: in a too.
+    b.undo()
+    a.follow(b.last_dirty)
+    test.assert_eq(a.text(), "zero\none\ntwo\nthree\n")
+}

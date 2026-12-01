@@ -559,6 +559,7 @@ struct CodeEditor : ui.Widget {
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
     _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
     _line_count: Int         // lines before the last edit (marks below it move with it)
+    last_dirty: Int          // the first line the last edit changed (-1: none) — for its twins (twin, follow)
     _theme: ui.Theme
     _hover_at: Pos
     _hover_text: String
@@ -652,6 +653,7 @@ struct CodeEditor : ui.Widget {
         self.extra = []
         self._word_mode = false
         self._line_count = self.buffer.line_count()
+        self.last_dirty = -1
         self._theme = null
         self.focusable = true
         self.expand = true
@@ -705,6 +707,60 @@ struct CodeEditor : ui.Widget {
         self.top = 0
         self.scroll_x = 0
         self.saved_version = 0
+    }
+
+    ---
+    Another editor of the same text (the same file in two places — two
+    editor groups): it shares this one's buffer, so an edit in either is
+    in both (the other one then calls `follow`); its own cursor, scroll,
+    colours; the same file, language, saved state, marks and change bars
+    to start with. Callbacks (on_change...) aren't copied.
+    ---
+    define twin(self) -> CodeEditor {
+        t := CodeEditor()
+        t.buffer = self.buffer
+        t.path = self.path
+        t.font = self.font
+        t.colors = self.colors
+        t.tab_size = self.tab_size
+        t.set_language(self.language)
+        t.saved_version = self.saved_version
+        t.cursor = self.cursor.copy()
+        t.anchor = self.cursor.copy()
+        t.top = self.top
+        t._line_count = self.buffer.line_count()
+        marks := []
+        for x in self.marks {
+            m: Mark = x
+            marks.append(Mark(m.line, m.col, m.message, level=m.level, end_col=m.end_col))
+        }
+        t.marks = marks
+        t.line_changes = self.line_changes
+        return t
+    }
+
+    ---
+    The shared buffer was edited through a twin, from line `dirty` on
+    (its last_dirty; -1: not known, all of it): its colours redone from
+    there, its marks moved with their lines, its cursors kept in the text.
+    ---
+    define follow(self, dirty: Int) -> void {
+        if dirty >= 0 { self.highlighter.changed(dirty) } else { self.highlighter.reset() }
+        self._shift_marks(dirty >= 0 ? dirty : 0)
+        self._line_count = self.buffer.line_count()
+        self.cursor = self.buffer.clamp(self.cursor)
+        self.anchor = self.buffer.clamp(self.anchor)
+        kept := []
+        for x in self.extra {
+            sl: Sel = x
+            sl.cursor = self.buffer.clamp(sl.cursor)
+            sl.anchor = self.buffer.clamp(sl.anchor)
+            kept.append(sl)
+        }
+        self.extra = kept
+        if self.search_text != "" { self._find_all() }
+        self._hover_at = null
+        self._hover_text = ""
     }
 
     define set_language(self, lang: syntax.Language) -> void {
@@ -1080,6 +1136,7 @@ struct CodeEditor : ui.Widget {
 
     define _changed(self) -> void {
         d := self.buffer.take_dirty()
+        self.last_dirty = d
         if d >= 0 { self.highlighter.changed(d) }
         if self.search_text != "" { self._find_all() }
         self._shift_marks(d)
