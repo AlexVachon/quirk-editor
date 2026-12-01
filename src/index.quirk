@@ -573,6 +573,9 @@ struct CodeEditor : ui.Widget {
     _card_hidden: Bool       // closed (a key, a click) until the mouse is on something else
     _card_key: String        // what _card_rows were laid out for
     _card_rows: List         // CardRows
+    _sig: List               // the signature shown: [label, active start, active end, doc markdown]; null: none
+    _sig_key: String         // what _sig_rows were laid out for
+    _sig_rows: List          // its doc's CardRows
     _card_box: List          // [x, y, w, h] where the card was drawn ([]: not shown)
     _card_scroll: Int        // pixels scrolled
     _mx: Int
@@ -632,6 +635,9 @@ struct CodeEditor : ui.Widget {
         self._card_hidden = false
         self._card_key = ""
         self._card_rows = []
+        self._sig = null
+        self._sig_key = ""
+        self._sig_rows = []
         self._card_box = []
         self._card_scroll = 0
         self._mx = -1
@@ -711,6 +717,7 @@ struct CodeEditor : ui.Widget {
         self._hidden = []
         self.line_colors = []
         self.highlights = []
+        self._sig = null
         self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
         self.anchor = Pos(0, 0)
@@ -1936,6 +1943,100 @@ struct CodeEditor : ui.Widget {
         self._hover_text = text
         self._card_scroll = 0
         return true
+    }
+
+    ---
+    Show a call's signature above the cursor (VS Code's parameter hints):
+    `label` ("define f(a: Int, b: String) -> Int"), the parameter being
+    typed at [active_start, active_end) of it (-1: none) in the accent,
+    underlined; `doc` (markdown) under it. Escape or a click hides it.
+    ---
+    define show_signature(self, label: String, active_start: Int = -1, active_end: Int = -1, doc: String = "") -> void {
+        self._sig = [label, active_start, active_end, doc]
+    }
+
+    define hide_signature(self) -> void {
+        self._sig = null
+    }
+
+    define signature_shown(self) -> Bool {
+        return self._sig != null
+    }
+
+    // The signature card, above the cursor's line (below it if there's no room).
+    define _draw_signature(self, win: window.Window, t: ui.Theme) -> void {
+        if self._sig == null { return }
+        label := String(self._sig[0])
+        a: Int = self._sig[1]
+        b: Int = self._sig[2]
+        doc := String(self._sig[3])
+        pad := 6
+        cw := self._char_w()
+        lh := self._line_h()
+        max_w := _min(self.width - 16, _max(280, 90 * cw))
+        inner := max_w - 2 * pad
+        if inner < 80 { return }
+        key := doc + "|" + String(inner) + "|" + String(t.line())
+        if key != self._sig_key {
+            style := CardStyle(t, fn(kind) { return self._color(String(kind)) }, self.language, cw, lh, tab_size=self.tab_size)
+            self._sig_rows = doc != "" ? card_rows(style, "", -1, doc, inner) : []
+            self._sig_key = key
+        }
+        doc_h := 0
+        doc_w := 0
+        for r in self._sig_rows {
+            row: CardRow = r
+            doc_h = doc_h + row.h
+            if row.w > doc_w { doc_w = row.w }
+        }
+        w := _min(max_w, _max(label.length() * cw, doc_w) + 2 * pad)
+        h := lh + 2 * pad + (doc_h > 0 ? doc_h + 5 : 0)
+        h = _min(h, _max(lh + 2 * pad, self.height / 2))
+        line_y := self.y + (self.row_of(self.cursor.line) - self.top) * lh
+        text_x := self.x + self._gutter_w() + 4
+        // (the parameter typed over the cursor)
+        x := text_x + self._col_x(self._vcol(self.cursor.line, self.cursor.col)) - self.scroll_x - pad - (a >= 0 ? a * cw : 0)
+        if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
+        if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
+        y := line_y - h - 2
+        if y < self.y { y = line_y + lh + 2 }
+        win.clip(x, y, w, h)
+        win.rect(x, y, w, h, ui.mix(t.surface, t.text, 6))
+        win.rect(x, y, w, h, t.border, fill=false)
+        win.clip(x + 1, y + 1, w - 2, h - 2)
+        ty := y + pad + 1
+        tx := x + pad
+        if a >= 0 and b > a and b <= label.length() {
+            self._text(win, label.substring(0, a), tx, ty, self._color("text"))
+            self._text(win, label.substring(a, b), tx + a * cw, ty, t.accent)
+            win.rect(tx + a * cw, ty + lh - 3, (b - a) * cw, 1, t.accent)
+            self._text(win, label.substring(b, label.length()), tx + b * cw, ty, self._color("text"))
+        } else {
+            self._text(win, label, tx, ty, self._color("text"))
+        }
+        if doc_h > 0 {
+            win.rect(x + 1, y + pad + lh + 2, w - 2, 1, t.border)
+            ry := y + pad + lh + 5
+            for r in self._sig_rows {
+                row: CardRow = r
+                rx := x + pad
+                for q in row.runs {
+                    run: List = q
+                    text := String(run[0])
+                    ink: Int = run[1]
+                    weight := String(run[2])
+                    if Bool(run[3]) {
+                        self._text(win, text, rx, ry + 1, ink)
+                        rx = rx + text.length() * cw
+                    } else {
+                        t.draw_text(win, text, rx, ry + 1, ink, weight=weight)
+                        rx = rx + t.text_w(text, weight)
+                    }
+                }
+                ry = ry + row.h
+            }
+        }
+        win.unclip()
     }
 
     --- In how many ms the hover card shows (0: it is due; -1: nothing to show). ---
@@ -3234,6 +3335,7 @@ struct CodeEditor : ui.Widget {
         if not self.focused { self._ctrl = false }          // (its key_up went elsewhere)
         self._draw_link(win, t)
         self._draw_card(win, t)
+        self._draw_signature(win, t)
         self._draw_completions(win, t)
     }
 
@@ -3333,6 +3435,10 @@ struct CodeEditor : ui.Widget {
                 return true
             }
             if self.completing() and self._comp_key(e) { return true }
+            if k == "escape" and self._sig != null and not self._finding() {
+                self._sig = null
+                return true
+            }
             used := self._keys(e)
             if self._comp_asked != null and not (k.endswith("shift") or k.endswith("alt") or k == "caps_lock") {
                 if (k == "backspace" or k == "delete") and self._comp_items.length() > 0 {
@@ -3355,6 +3461,7 @@ struct CodeEditor : ui.Widget {
                 return true
             }
         }
+        if e.kind == "mouse_down" { self._sig = null }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._fold_click(e.x, e.y) { return true }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
             p := self.pos_at(e.x, e.y)

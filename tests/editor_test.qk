@@ -1237,3 +1237,40 @@ define test_fold_gutter_and_dots() -> void {
     }
     app.close()
 }
+
+// A call's signature over the cursor: the parameter typed underlined in the
+// accent, the doc under it; Escape (after the completions) and a click hide it.
+define test_signature_card() -> void {
+    if not window.available() { return }
+    text := ""
+    for i: Int in 0..10 { text = text + "line " + String(i) + "\n" }
+    ed := editor.CodeEditor(text + "x := f(1, ", syntax.quirk())
+    app := new_app(ed)
+    lh := ed._line_h()
+    cw := ed._char_w()
+    ed.move_to(P(10, 10))
+    ed.show_signature("define f(a: Int, b: Int) -> Int", 16, 22, "Adds them.")
+    test.assert_true(ed.signature_shown())
+    app.draw()
+    // The underline of "b: Int" (accent): somewhere above the cursor's line.
+    accent := app.theme.accent % 16777216
+    found := false
+    line_y := ed.y + 10 * lh
+    for y: Int in (ed.y)..(line_y) {
+        for x: Int in (ed.x)..(ed.x + ed.width) {
+            if not found and app.win.pixel(x, y) == accent { found = true }
+        }
+    }
+    test.assert_true(found)
+    key(app, "escape")
+    test.assert_false(ed.signature_shown())
+    ed.show_signature("define f(a: Int)")
+    e := window.Event("mouse_down")
+    e.button = 1
+    e.clicks = 1
+    e.x = ed.x + ed._gutter_w() + 20
+    e.y = ed.y + lh / 2
+    app.dispatch(e)
+    test.assert_false(ed.signature_shown())
+    app.close()
+}
