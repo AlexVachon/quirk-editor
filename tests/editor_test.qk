@@ -1468,3 +1468,38 @@ define test_sticky_scroll() -> void {
     test.assert_eq(ed.sticky_lines(), [])
     app.close()
 }
+
+// Word wrap's later rows indented like their line; Home / End by row first.
+define test_wrap_indent_and_home_end() -> void {
+    if not window.available() { return }
+    test.assert_eq(String(editor._pieces("    aaa bbb ccc", 11, 4)), String([[0, 8], [8, 15]]))      // (rows after the first: 7 columns — "bbb ccc" fits)
+    long := "        "
+    for i: Int in 0..40 { long = long + "word" + String(i) + " " }
+    ed := editor.CodeEditor("x\n" + long + "\ny\n")
+    app := new_app(ed)
+    ed.wrap = true
+    app.layout()
+    lh := ed._line_h()
+    cw := ed._char_w()
+    tx := ed.x + ed._gutter_w() + 4
+    test.assert_true(ed.row_count() > 4)                      // (the rows laid out)
+    e: List = ed._wrows[2]                                    // (line 1's second row)
+    a: Int = e[1]
+    b: Int = e[2]
+    // Its text starts 8 columns in; a click there: the row's start.
+    test.assert_eq(ed.screen_x(1, a), tx + ed._col_x(8))
+    p := ed.pos_at(tx + ed._col_x(8) + 1, ed.y + 2 * lh + lh / 2)
+    test.assert_true(p.same(editor.Pos(1, a)))
+    // End: the row's end, then the line's; Home: the row's start, then the line's.
+    ed.move_to(editor.Pos(1, a + 2))
+    key(app, "end")
+    test.assert_true(ed.cursor.same(editor.Pos(1, b - 1)))
+    key(app, "end")
+    test.assert_eq(ed.cursor.col, ed.buffer.line(1).length())
+    ed.move_to(editor.Pos(1, a + 2))
+    key(app, "home")
+    test.assert_true(ed.cursor.same(editor.Pos(1, a)))
+    key(app, "home")
+    test.assert_true(ed.cursor.same(editor.Pos(1, 8)))                 // (the line's first non-blank)
+    app.close()
+}

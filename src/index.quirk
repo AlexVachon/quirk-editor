@@ -1683,6 +1683,13 @@ struct CodeEditor : ui.Widget {
         return e
     }
 
+    // The pixels a row of `line` is indented by: none for its first, its
+    // line's indentation for the rest (wrapping).
+    define _piece_indent(self, line: Int, first: Bool) -> Int {
+        if first or not self._wrapping() { return 0 }
+        return self._col_x(_wrap_indent(self.buffer.line(line), self._wrap_cols(), self.tab_size))
+    }
+
     // Where the piece of line `line` holding `col` starts (0: not wrapping).
     define _piece_start(self, line: Int, col: Int) -> Int {
         if not self._wrapping() or line >= self.buffer.line_count() { return 0 }
@@ -1693,8 +1700,11 @@ struct CodeEditor : ui.Widget {
     --- The x on screen of (line, col) (scrolled; wrapping: from its piece's start). ---
     define screen_x(self, line: Int, col: Int) -> Int {
         text_x := self.x + self._gutter_w() + 4
-        shift := self._wrapping() ? self._col_x(self._vcol(line, self._piece_start(line, col))) : self.scroll_x
-        return text_x + self._col_x(self._vcol(line, col)) - shift
+        if not self._wrapping() or line >= self.buffer.line_count() { return text_x + self._col_x(self._vcol(line, col)) - self.scroll_x }
+        e := self._row_piece(self.row_of_pos(Pos(line, col)))
+        a := e != null ? Int(e[1]) : 0
+        first := e == null or Bool(e[3])
+        return text_x + self._piece_indent(line, first) + self._col_x(self._vcol(line, col)) - self._col_x(self._vcol(line, a))
     }
 
     --- The y on screen of the top of position `p`'s row. ---
@@ -1715,6 +1725,7 @@ struct CodeEditor : ui.Widget {
             a: Int = e[1]
             b: Int = e[2]
             last: Bool = e[4]
+            x = x - self._piece_indent(line, Bool(e[3]))          // (a later row: indented)
             if x < 0 and not round { return [line, -1, false] }
             v := self._vcol(line, a) + Int(Double(x) / self._char_wf() + (round ? 0.5 : 0.0))
             col := self._col_at_vcol(line, v < 0 ? 0 : v)
@@ -3234,7 +3245,8 @@ struct CodeEditor : ui.Widget {
             // (by the rows shown: a long line is several; the goal: a column within the row)
             here := self._row_piece(self.row_of_pos(self.cursor))
             start := here != null ? self._vcol(self.cursor.line, Int(here[1])) : 0
-            want := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col) - start
+            lead := here != null and not Bool(here[3]) ? _wrap_indent(self.buffer.line(self.cursor.line), self._wrap_cols(), self.tab_size) : 0
+            want := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col) - start + lead
             row := self.row_of_pos(self.cursor) + lines
             if row < 0 {
                 self.move_to(Pos(0, 0), keep)
@@ -3245,7 +3257,8 @@ struct CodeEditor : ui.Widget {
                 ln: Int = e[0]
                 a: Int = e[1]
                 b: Int = e[2]
-                col := self._col_at_vcol(ln, self._vcol(ln, a) + want)
+                lead2 := Bool(e[3]) ? 0 : _wrap_indent(self.buffer.line(ln), self._wrap_cols(), self.tab_size)
+                col := self._col_at_vcol(ln, self._vcol(ln, a) + _max(0, want - lead2))
                 most := Bool(e[4]) ? b : (b > a ? b - 1 : a)
                 if col > most { col = most }
                 if col < a { col = a }
@@ -3278,9 +3291,30 @@ struct CodeEditor : ui.Widget {
     }
 
     define _home(self, keep: Bool) -> void {
+        // (wrapping: a later row's start first, then the line's)
+        e := self._row_piece(self.row_of_pos(self.cursor))
+        if e != null and not Bool(e[3]) and self.cursor.col != Int(e[1]) {
+            self.move_to(Pos(self.cursor.line, Int(e[1])), keep)
+            return
+        }
         line := self.buffer.line(self.cursor.line)
         first := _leading_ws(line).length()
         self.move_to(Pos(self.cursor.line, self.cursor.col == first ? 0 : first), keep)   // first non-blank, then column 0
+    }
+
+    // End: the line's end — wrapping, its row's end first (before the
+    // space it broke after: the next row starts at the piece's end).
+    define _end(self, keep: Bool) -> void {
+        n := self.buffer.line(self.cursor.line).length()
+        e := self._row_piece(self.row_of_pos(self.cursor))
+        if e != null and not Bool(e[4]) {
+            row_end := _max(Int(e[1]), Int(e[2]) - 1)
+            if self.cursor.col != row_end {
+                self.move_to(Pos(self.cursor.line, row_end), keep)
+                return
+            }
+        }
+        self.move_to(Pos(self.cursor.line, n), keep)
     }
 
     // ----- geometry -----
@@ -3671,7 +3705,7 @@ struct CodeEditor : ui.Widget {
                     mi = saved[3]
                     ki = saved[4]
                 }
-                self.scroll_x = self._col_x(self._vcol(i, Int(seg[1])))
+                self.scroll_x = self._col_x(self._vcol(i, Int(seg[1]))) - self._piece_indent(i, first_row)
             }
             colored := false
             while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) <= i {
@@ -3705,7 +3739,8 @@ struct CodeEditor : ui.Widget {
                 end_x := last_row ? self.x + self.width : text_x + self._col_x(self._vcol(i, Int(seg[2]))) - self.scroll_x
                 // (broken after a space: half a cell less — the next piece's first glyph can lean into the edge)
                 if not last_row and Int(seg[2]) > 0 and line[Int(seg[2]) - 1] == " " { end_x = end_x - cw / 2 }
-                win.clip(self.x + gw, y, end_x - (self.x + gw), lh)
+                from_x := first_row ? self.x + gw : text_x + self._piece_indent(i, false) - 2     // (the indent: nothing of the line in it)
+                win.clip(from_x, y, end_x - from_x, lh)
             } else {
                 win.clip(self.x + gw, self.y, self.width - gw, self.height)
             }
@@ -4090,7 +4125,7 @@ struct CodeEditor : ui.Widget {
         if k == "pageup" or k == "page_up" { self._vertical(-self._rows_visible(), ext); return true }
         if k == "pagedown" or k == "page_down" { self._vertical(self._rows_visible(), ext); return true }
         if k == "home" { self._home(ext); return true }
-        if k == "end" { self.move_to(Pos(self.cursor.line, self.buffer.line(self.cursor.line).length()), ext); return true }
+        if k == "end" { self._end(ext); return true }
         if k == "backspace" { self._backspace(false); return true }
         if k == "delete" { self._delete_forward(false); return true }
         if k == "return" or k == "enter" or k == "kp_enter" { self._newline(); return true }
@@ -4467,11 +4502,13 @@ define _pieces(text: String, cols: Int, tab: Int) -> List {
         v.append(w)
     }
     if w <= cols { return [[0, n]] }
+    ind := _wrap_indent(text, cols, tab)                 // (the rows after the first: that much narrower)
     out := []
     a := 0
     while a < n {
+        room := a == 0 ? cols : cols - ind
         b := a
-        while b < n and Int(v[b + 1]) - Int(v[a]) <= cols { b = b + 1 }
+        while b < n and Int(v[b + 1]) - Int(v[a]) <= room { b = b + 1 }
         if b >= n {
             out.append([a, n])
             break
@@ -4484,4 +4521,21 @@ define _pieces(text: String, cols: Int, tab: Int) -> List {
         a = b
     }
     return out
+}
+
+// The columns a wrapped line's later rows are indented by: its own
+// indentation (VS Code's "same"), none when that's over half the row.
+define _wrap_indent(text: String, cols: Int, tab: Int) -> Int {
+    w := 0
+    for k: Int in 0..text.length() {
+        c := text[k]
+        if c == " " {
+            w = w + 1
+        } elif c == "\t" {
+            w = w + tab - (w % tab)
+        } else {
+            break
+        }
+    }
+    return w * 2 > cols ? 0 : w
 }
