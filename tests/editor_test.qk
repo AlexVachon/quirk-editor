@@ -1735,3 +1735,97 @@ define test_change_click_and_peek() -> void {
     typed(app, "x")                                          // (an edit closes it)
     test.assert_false(ed.peek_shown())
 }
+
+// ───── line and selection commands ─────
+
+define test_copy_and_duplicate_lines() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("one\ntwo\n")
+    app := new_app(ed)
+    ed.move_to(editor.Pos(0, 1))
+    key(app, "down", shift=true, alt=true)                   // (Shift+Alt+Down: the copy below, the cursor on it)
+    test.assert_eq(ed.text(), "one\none\ntwo\n")
+    test.assert_eq(String(ed.cursor), "2:2")
+    key(app, "up", shift=true, alt=true)                     // (up: the cursor stays on the upper one)
+    test.assert_eq(ed.text(), "one\none\none\ntwo\n")
+    test.assert_eq(String(ed.cursor), "2:2")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "one\none\ntwo\n")
+    ed.select(editor.Pos(2, 0), editor.Pos(2, 2))
+    ed.duplicate_selection()
+    test.assert_eq(ed.text(), "one\none\ntwtwo\n")
+    test.assert_eq(ed.selected_text(), "tw")
+}
+
+define test_insert_line_and_join() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("    a = 1\nb\n")
+    app := new_app(ed)
+    ed.move_to(editor.Pos(0, 3))
+    key(app, "return", ctrl=true)
+    test.assert_eq(ed.text(), "    a = 1\n    \nb\n")
+    test.assert_eq(String(ed.cursor), "2:5")
+    key(app, "return", ctrl=true, shift=true)
+    test.assert_eq(ed.text(), "    a = 1\n    \n    \nb\n")
+    test.assert_eq(String(ed.cursor), "2:5")
+    ed2 := editor.CodeEditor("call(a,\n     b,\n     c)\nnext\n")
+    ed2.select(editor.Pos(0, 0), editor.Pos(2, 1))
+    ed2.join_lines()
+    test.assert_eq(ed2.text(), "call(a, b, c)\nnext\n")
+    ed2.move_to(editor.Pos(0, 0))
+    ed2.join_lines()                                         // (nothing selected: this line and the next)
+    test.assert_eq(ed2.text(), "call(a, b, c) next\n")
+    test.assert_eq(String(ed2.cursor), "1:14")
+}
+
+define test_transform_case_and_sort() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("hello wORLD foo\n")
+    app := new_app(ed)
+    ed.select(editor.Pos(0, 0), editor.Pos(0, 11))
+    ed.transform_case("upper")
+    test.assert_eq(ed.text(), "HELLO WORLD foo\n")
+    ed.transform_case("title")
+    test.assert_eq(ed.text(), "Hello World foo\n")
+    test.assert_eq(ed.selected_text(), "Hello World")
+    ed.move_to(editor.Pos(0, 13))                             // (no selection: the word)
+    ed.transform_case("upper")
+    test.assert_eq(ed.text(), "Hello World FOO\n")
+    ed.transform_case("lower")
+    test.assert_eq(ed.text(), "Hello World foo\n")
+    s := editor.CodeEditor("pear\napple\nfig\n")
+    s.sort_lines()
+    test.assert_eq(s.text(), "apple\nfig\npear\n")
+    s.sort_lines(true)
+    test.assert_eq(s.text(), "pear\nfig\napple\n")
+    s.select(editor.Pos(1, 0), editor.Pos(2, 5))
+    s.sort_lines()
+    test.assert_eq(s.text(), "pear\napple\nfig\n")
+}
+
+define test_expand_shrink_selection() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("define f(x) {\n    print(\"a b\", g(x + 1))\n}\n", syntax.quirk())
+    app := new_app(ed)
+    app.draw()
+    ed.move_to(editor.Pos(1, 20))                            // (in "x" of g(x + 1))
+    steps := []
+    for k: Int in 0..7 {
+        key(app, "right", shift=true, alt=true)
+        steps.append(ed.selected_text())
+    }
+    test.assert_eq(steps, ["x", "x + 1", "(x + 1)", "\"a b\", g(x + 1)", "(\"a b\", g(x + 1))",
+                           "print(\"a b\", g(x + 1))", "    print(\"a b\", g(x + 1))"])
+    key(app, "left", shift=true, alt=true)
+    test.assert_eq(ed.selected_text(), "print(\"a b\", g(x + 1))")
+    key(app, "left", shift=true, alt=true)
+    key(app, "left", shift=true, alt=true)
+    test.assert_eq(ed.selected_text(), "\"a b\", g(x + 1)")
+    ed.move_to(editor.Pos(1, 13))                            // (in the string: its text, then with the quotes)
+    ed.expand_selection()
+    test.assert_eq(ed.selected_text(), "b")
+    ed.expand_selection()
+    test.assert_eq(ed.selected_text(), "a b")
+    ed.expand_selection()
+    test.assert_eq(ed.selected_text(), "\"a b\"")
+}
