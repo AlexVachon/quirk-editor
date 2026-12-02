@@ -1698,3 +1698,40 @@ define test_snippet_from_completion() -> void {
     test.assert_eq(ed.selected_text(), "x")
     app.draw()                                               // (its places boxed)
 }
+
+// ───── the peek ─────
+
+define test_change_click_and_peek() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\nb\nc\n")
+    app := new_app(ed)
+    ed.set_line_changes([[1, "modified"]])
+    clicked := []
+    ed.on_change_click = fn(e, line) { clicked.append(line) }
+    app.draw()
+    d := window.Event("mouse_down")
+    d.button = 1
+    d.x = ed.x + ed._gutter_w() - 3
+    d.y = ed.screen_y(editor.Pos(1, 0)) + 2
+    app.dispatch(d)
+    test.assert_eq(clicked, [1])
+    picked := []
+    ed.show_peek(1, "a.txt", [["b", "deleted"], ["B", "added"]], ["Stage", "Close"], fn(a) { picked.append(a) })
+    app.draw()
+    test.assert_eq(ed._peek_box.length(), 4)
+    h: List = ed._peek_hits[1]                               // (laid out from the right)
+    test.assert_eq(String(h[2]), "Stage")
+    c := window.Event("mouse_down")
+    c.button = 1
+    c.x = Int(h[0]) + 2
+    c.y = Int(ed._peek_box[1]) + 4
+    app.dispatch(c)
+    test.assert_eq(picked, ["Stage"])
+    test.assert_eq(String(ed.cursor), "1:1")                 // (the click was the peek's, not the text's)
+    key(app, "escape")
+    test.assert_false(ed.peek_shown())
+    ed.show_peek(1, "a.txt", [], [], null)
+    ed.move_to(editor.Pos(0, 1))
+    typed(app, "x")                                          // (an edit closes it)
+    test.assert_false(ed.peek_shown())
+}
