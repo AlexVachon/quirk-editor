@@ -1464,6 +1464,13 @@ define test_sticky_scroll() -> void {
     app.dispatch(e)
     test.assert_eq(ed.cursor.line, 23)
     test.assert_eq(ed.row_of(23) - ed.top, 1)                // (where its pinned row was)
+    // The find bar stays over the pinned lines (it was drawn under them: gone as it scrolled).
+    ed.top = 30
+    ed.open_find(false)
+    app.draw()
+    fb := ed.find_bar
+    test.assert_eq(app.win.pixel(fb.x + fb.width / 2, fb.y + 2), app.theme.surface % 16777216)
+    ed.close_find()
     ed.sticky = false
     test.assert_eq(ed.sticky_lines(), [])
     app.close()

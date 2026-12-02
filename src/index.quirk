@@ -4141,11 +4141,12 @@ struct CodeEditor : ui.Widget {
         self.scroll_x = keep_sx
         win.unclip()
         self._rows = self._rows_visible()
+        // (the pinned lines and the bars first: the find bar over them — it stays as the text scrolls)
+        self._draw_sticky(win, t)
+        self._draw_scrollbars(win, t)
         if self._finding() { self.find_bar.draw(win, t) }
         if not self.focused { self._ctrl = false }          // (its key_up went elsewhere)
         self._draw_link(win, t)
-        self._draw_sticky(win, t)
-        self._draw_scrollbars(win, t)
         self._draw_card(win, t)
         self._draw_signature(win, t)
         self._draw_completions(win, t)
