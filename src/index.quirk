@@ -567,6 +567,8 @@ struct CodeEditor : ui.Widget {
     lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
     scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
     bracket_match: Bool      // the bracket at the cursor and its pair boxed
+    snippet: List            // a snippet being filled in: its stops [index, start Pos, end Pos], in Tab order ($0 last); [] none
+    _snip_at: Int            // the stop the cursor is in
     occurrences: List        // [line, start, end]: the uses of the name at the cursor, shaded (set_occurrences)
     word_occurrences: Bool   // with none set: the same word's whole-word uses (no language server's)
     _bm_key: String          // what _bm (the bracket pair) was found for
@@ -698,6 +700,8 @@ struct CodeEditor : ui.Widget {
         self.lightbulb_line = -1
         self.scrollbars = true
         self.bracket_match = true
+        self.snippet = []
+        self._snip_at = -1
         self.occurrences = []
         self.word_occurrences = false
         self._bm_key = ""
@@ -1223,6 +1227,7 @@ struct CodeEditor : ui.Widget {
         if d >= 0 { self.highlighter.changed(d) }
         if self.search_text != "" { self._find_all() }
         self._fix_folds(d, self.buffer.line_count() - self._line_count)
+        self._snippet_edited()
         self._rows_gen = self._rows_gen + 1                 // (wrapping: the rows again — a typed group keeps its version)
         self.occurrences = []                               // (a server's: their places moved; asked again)
         self._shift_marks(d)
@@ -2466,6 +2471,10 @@ struct CodeEditor : ui.Widget {
         start := item.start >= 0 ? item.start : at.col
         if start > self.cursor.col { start = self.cursor.col }
         self.close_completions()
+        if item.kind == "snippet" {
+            self.insert_snippet(item.insert, Pos(self.cursor.line, start))       // (its places to Tab through)
+            return true
+        }
         self.select(Pos(self.cursor.line, start), self.cursor)
         self.insert(item.insert)
         self.buffer.seal()
@@ -3536,6 +3545,131 @@ struct CodeEditor : ui.Widget {
         win.unclip()
     }
 
+    // ----- snippets -----
+
+    ---
+    Insert snippet `body` (VS Code's syntax: `$1`, `${1:text}`,
+    `${1|one,two|}`, `$0`, `$TM_FILENAME`, `$TM_SELECTED_TEXT`; `\$` a
+    dollar) in place of the text from `from` (the prefix typed) to the
+    cursor — `from` null: in place of the selection;
+    its later lines indented like the cursor's line, a tab as `tab_size`
+    spaces; then its first place selected — Tab the next one, Shift+Tab
+    the one before, Escape (or the last, $0) done.
+    ---
+    define insert_snippet(self, body: String, from: Pos = null) -> void {
+        start := from != null ? from : self.selection_start()
+        stop := from != null ? self.cursor.copy() : self.selection_end()
+        lead := _leading_ws(self.buffer.line(start.line))
+        parsed := parse_snippet(body, self._snippet_vars())
+        text := String(parsed[0])
+        stops: List = parsed[1]
+        // (its later lines: the line's indentation; tabs as the indent unit)
+        unit := " " * self.tab_size
+        lines := text.split("\n")
+        out := []
+        for i: Int in 0..lines.length() {
+            l := String(lines[i]).replace("\t", unit)
+            out.append(i == 0 ? l : lead + l)
+        }
+        text = "\n".join(out)
+        self.extra = []
+        self.buffer.seal()
+        self.select(start, stop)
+        self.delete_selection()
+        at := self.cursor.copy()
+        self.insert(text)
+        self.buffer.seal()
+        // The stops' places in the text inserted (an offset → a Pos; the indentation added counted).
+        placed := []
+        for x in stops {
+            st: List = x
+            placed.append([Int(st[0]), _offset_pos(text, at, _shift_offset(String(parsed[0]), Int(st[1]), lead.length(), self.tab_size)),
+                           _offset_pos(text, at, _shift_offset(String(parsed[0]), Int(st[2]), lead.length(), self.tab_size))])
+        }
+        placed.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            xi: Int = x[0]
+            yi: Int = y[0]
+            if xi == 0 { xi = 100000 }                      // ($0: the last)
+            if yi == 0 { yi = 100000 }
+            return xi - yi
+        })
+        if placed.length() == 0 { return }
+        self.snippet = placed
+        self.buffer._log = []
+        self._snip_at = -1
+        self.next_stop(1)
+    }
+
+    --- Tab: the snippet's next place selected (`by` -1: the one before); past the last, or at $0: done. ---
+    define next_stop(self, by: Int) -> void {
+        if self.snippet.length() == 0 { return }
+        k := self._snip_at + by
+        if k < 0 { k = 0 }
+        if k >= self.snippet.length() {
+            self.end_snippet()
+            return
+        }
+        self._snip_at = k
+        st: List = self.snippet[k]
+        a: Pos = st[1]
+        b: Pos = st[2]
+        self.select(self.buffer.clamp(a), self.buffer.clamp(b))
+        if Int(st[0]) == 0 { self.end_snippet() }          // ($0: where the cursor ends up, nothing more to fill)
+    }
+
+    --- Leave the snippet (its places forgotten; the text stays). ---
+    define end_snippet(self) -> void {
+        self.snippet = []
+        self._snip_at = -1
+        self.buffer._log = null
+    }
+
+    // After an edit: the stops moved with the text (the one being typed in keeps its start).
+    define _snippet_edited(self) -> void {
+        if self.snippet.length() == 0 { return }
+        log: List = self.buffer._log
+        if log == null {
+            self.buffer._log = []
+            return
+        }
+        for x in log {
+            e: _Edit = x
+            for i: Int in 0..self.snippet.length() {
+                st: List = self.snippet[i]
+                a: Pos = st[1]
+                b: Pos = st[2]
+                keep := i == self._snip_at and e.kind == "insert" and e.at.same(a)
+                st[1] = keep ? a : self.buffer.map_pos(a, e)
+                st[2] = self.buffer.map_pos(b, e)
+            }
+        }
+        self.buffer._log = []
+        // (the cursor gone out of the snippet's lines: done)
+        first: List = self.snippet[0]
+        last: List = self.snippet[self.snippet.length() - 1]
+        lo: Pos = first[1]
+        hi: Pos = last[2]
+        for x in self.snippet {
+            st: List = x
+            p: Pos = st[1]
+            q: Pos = st[2]
+            if p.before(lo) { lo = p }
+            if hi.before(q) { hi = q }
+        }
+        if self.cursor.line < lo.line or self.cursor.line > hi.line { self.end_snippet() }
+    }
+
+    // The variables a snippet can use: its file's name.
+    define _snippet_vars(self) -> Map {
+        name := self.path
+        k := _max(_last_of(name, "/"), _last_of(name, "\\"))
+        base := k >= 0 ? name.substring(k + 1, name.length()) : name
+        dot := _last_of(base, ".")
+        return {"TM_FILENAME": base, "TM_FILENAME_BASE": dot > 0 ? base.substring(0, dot) : base, "TM_SELECTED_TEXT": self.selected_text()}
+    }
+
     // ----- brackets, occurrences -----
 
     ---
@@ -4087,6 +4221,16 @@ struct CodeEditor : ui.Widget {
                     }
                 }
             }
+            for x1 in self.snippet {                         // (a snippet's places still to fill: boxed)
+                st: List = x1
+                sp: Pos = st[1]
+                ep: Pos = st[2]
+                if sp.line == i and Int(st[0]) != 0 {
+                    a := self._vcol(i, sp.col)
+                    b := ep.line == i ? self._vcol(i, ep.col) : self._vcol(i, line.length())
+                    win.rect(text_x + self._col_x(a) - self.scroll_x, y, _max(self._col_x(b) - self._col_x(a), 2), lh, bm_ink, fill=false)
+                }
+            }
             if has_sel and i >= sel_s.line and i <= sel_e.line and self.match_index() < 0 {
                 a := i == sel_s.line ? self._vcol(i, sel_s.col) : 0
                 b := i == sel_e.line ? self._vcol(i, sel_e.col) : self._vcol(i, line.length()) + 1
@@ -4469,6 +4613,10 @@ struct CodeEditor : ui.Widget {
         if k == "backspace" { self._backspace(false); return true }
         if k == "delete" { self._delete_forward(false); return true }
         if k == "return" or k == "enter" or k == "kp_enter" { self._newline(); return true }
+        if k == "tab" and self.snippet.length() > 0 {
+            self.next_stop(e.shift ? -1 : 1)
+            return true
+        }
         if k == "tab" { self._indent(e.shift); return true }
         if k == "f3" {
             if self.search_text == "" and self.find_bar != null and self.find_bar.find_input.text != "" { self.find_bar._search() }
@@ -4477,6 +4625,10 @@ struct CodeEditor : ui.Widget {
         }
         if k == "escape" and self._finding() {
             self.close_find()
+            return true
+        }
+        if k == "escape" and self.snippet.length() > 0 {
+            self.end_snippet()
             return true
         }
         if k == "escape" and self.has_selection() { self.move_to(self.cursor); return true }
@@ -4878,4 +5030,150 @@ define _wrap_indent(text: String, cols: Int, tab: Int) -> Int {
         }
     }
     return w * 2 > cols ? 0 : w
+}
+
+---
+A snippet body (VS Code's syntax) as [its text, its stops: [index, start
+offset, end offset] each] — `$1`, `${1}`, `${1:default}` (a default with
+its own stops inside), `${1|one,two|}` (the first choice), `$0`;
+`$NAME` / `${NAME}` from `vars` ("" if not there); `\\$`, `\\}`, `\\\\`
+the character itself. A stop's later copies (its index again): plain text.
+---
+define parse_snippet(body: String, vars: Map) -> List {
+    stops := []
+    seen := {}
+    text := _snip_parse(body, 0, body.length(), vars, stops, seen, 0)
+    return [text, stops]
+}
+
+// `body[from..to]` parsed; `base`: its offset in the whole text. Its text.
+define _snip_parse(body: String, from: Int, to: Int, vars: Map, stops: List, seen: Map, base: Int) -> String {
+    out := ""
+    i := from
+    while i < to {
+        c := body[i]
+        if c == "\\" and i + 1 < to and "$}\\".contains(body[i + 1]) {
+            out = out + body[i + 1]
+            i = i + 2
+            continue
+        }
+        if c == "$" and i + 1 < to {
+            n := body[i + 1]
+            if n >= "0" and n <= "9" {
+                j := i + 1
+                while j < to and body[j] >= "0" and body[j] <= "9" { j = j + 1 }
+                idx := Int(body.substring(i + 1, j))
+                _snip_stop(stops, seen, idx, base + out.length(), base + out.length())
+                i = j
+                continue
+            }
+            if n == "{" {
+                close := _snip_close(body, i + 2, to)
+                inner := body.substring(i + 2, close)
+                j := 0
+                while j < inner.length() and inner[j] >= "0" and inner[j] <= "9" { j = j + 1 }
+                if j > 0 {
+                    idx := Int(inner.substring(0, j))
+                    at := base + out.length()
+                    if j < inner.length() and inner[j] == ":" {
+                        dflt := _snip_parse(body, i + 2 + j + 1, close, vars, stops, seen, at)
+                        out = out + dflt
+                    } elif j < inner.length() and inner[j] == "|" {
+                        choices := inner.substring(j + 1, inner.length())
+                        if choices.endswith("|") { choices = choices.substring(0, choices.length() - 1) }
+                        out = out + String(choices.split(",")[0])
+                    }
+                    _snip_stop(stops, seen, idx, at, base + out.length())
+                } else {
+                    name := inner
+                    colon := inner.find(":", 0)
+                    dflt := ""
+                    if colon >= 0 {
+                        name = inner.substring(0, colon)
+                        dflt = inner.substring(colon + 1, inner.length())
+                    }
+                    v := vars.has(name) ? String(vars[name]) : dflt
+                    out = out + v
+                }
+                i = close + 1
+                continue
+            }
+            if _is_word(n) {
+                j := i + 1
+                while j < to and _is_word(body[j]) { j = j + 1 }
+                name := body.substring(i + 1, j)
+                out = out + (vars.has(name) ? String(vars[name]) : "")
+                i = j
+                continue
+            }
+        }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
+// The `}` closing a `${` whose inside starts at `from` (nested ones skipped).
+define _snip_close(body: String, from: Int, to: Int) -> Int {
+    depth := 1
+    i := from
+    while i < to {
+        c := body[i]
+        if c == "\\" {
+            i = i + 2
+            continue
+        }
+        if c == "{" and i > 0 and body[i - 1] == "$" { depth = depth + 1 }
+        if c == "}" {
+            depth = depth - 1
+            if depth == 0 { return i }
+        }
+        i = i + 1
+    }
+    return to
+}
+
+define _snip_stop(stops: List, seen: Map, idx: Int, a: Int, b: Int) -> void {
+    k := String(idx)
+    if seen.has(k) { return }                              // (a later copy: just its text)
+    seen[k] = true
+    stops.append([idx, a, b])
+}
+
+// Offset `off` of the parsed text, in the text as inserted (its later
+// lines `lead` more characters in; a tab `tab` spaces).
+define _shift_offset(parsed: String, off: Int, lead: Int, tab: Int) -> Int {
+    n := 0
+    for i: Int in 0..off {
+        if i >= parsed.length() { break }
+        c := parsed[i]
+        if c == "\n" { n = n + 1 + lead } elif c == "\t" { n = n + tab } else { n = n + 1 }
+    }
+    return n
+}
+
+// Offset `off` of `text` (inserted at `at`) as a position.
+define _offset_pos(text: String, at: Pos, off: Int) -> Pos {
+    line := at.line
+    col := at.col
+    for i: Int in 0..off {
+        if i >= text.length() { break }
+        if text[i] == "\n" {
+            line = line + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+    }
+    return Pos(line, col)
+}
+
+// Where `c` is last in `s` (-1: not there).
+define _last_of(s: String, c: String) -> Int {
+    i := s.length() - 1
+    while i >= 0 {
+        if s[i] == c { return i }
+        i = i - 1
+    }
+    return -1
 }
