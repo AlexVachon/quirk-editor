@@ -1050,7 +1050,7 @@ define test_spacers_click_scroll_draw() -> void {
     app.draw()
     // Row 0: line 0 on its colour; rows 1-2: the spacer (no text); row 3: line 1.
     tx := ed.x + ed._gutter_w() + 4
-    test.assert_eq(app.win.pixel(ed.x + ed.width - 4, ed.y + lh / 2), red % 16777216)
+    test.assert_eq(app.win.pixel(ed.x + ed.width - ed._sb_w() - 4, ed.y + lh / 2), red % 16777216)
     test.assert_true(ed.pos_at(tx + 2, ed.y + lh + lh / 2).same(P(1, 0)))          // (a spacer row: the line below)
     test.assert_true(ed.word_at(tx + 2, ed.y + lh + lh / 2) == null)
     test.assert_true(ed.pos_at(tx + 2, ed.y + 3 * lh + lh / 2).same(P(1, 0)))
@@ -1229,11 +1229,11 @@ define test_fold_gutter_and_dots() -> void {
     red := window.hex("#c01010")
     ed.set_line_colors([[6, red]])
     app.draw()
-    test.assert_eq(app.win.pixel(ed.x + ed.width - 4, ed.y + 6 * lh + lh / 2), red % 16777216)
+    test.assert_eq(app.win.pixel(ed.x + ed.width - ed._sb_w() - 4, ed.y + 6 * lh + lh / 2), red % 16777216)
     ed.toggle_fold(5)
     app.draw()
     for r: Int in 0..12 {
-        test.assert_true(app.win.pixel(ed.x + ed.width - 4, ed.y + r * lh + lh / 2) != red % 16777216, "row " + String(r))
+        test.assert_true(app.win.pixel(ed.x + ed.width - ed._sb_w() - 4, ed.y + r * lh + lh / 2) != red % 16777216, "row " + String(r))
     }
     app.close()
 }
@@ -1426,7 +1426,7 @@ define test_breakpoints_and_stopped_line() -> void {
     red := window.hex("#e51400") % 16777216
     cx := ed.x + Int(Double(ed._char_w()) * 0.9)
     test.assert_eq(app.win.pixel(cx, ed.y + 5 * lh + lh / 2), red)
-    test.assert_eq(app.win.pixel(ed.x + ed.width - 4, ed.y + 4 * lh + lh / 2), window.hex("#4b4b18") % 16777216)
+    test.assert_eq(app.win.pixel(ed.x + ed.width - ed._sb_w() - 4, ed.y + 4 * lh + lh / 2), window.hex("#4b4b18") % 16777216)
     ed.set_stopped(-1)
     app.close()
 }
@@ -1501,5 +1501,99 @@ define test_wrap_indent_and_home_end() -> void {
     test.assert_true(ed.cursor.same(editor.Pos(1, a)))
     key(app, "home")
     test.assert_true(ed.cursor.same(editor.Pos(1, 8)))                 // (the line's first non-blank)
+    app.close()
+}
+
+// The lightbulb: drawn in its line's gutter (the fold column); a click on
+// it calls on_lightbulb (not a fold).
+define test_lightbulb() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("struct S {\n    a: Int\n}\nx := 1\n", syntax.quirk())
+    app := new_app(ed)
+    lh := ed._line_h()
+    got := []
+    ed.on_lightbulb = fn(e, line) { got.append(line) }
+    ed.lightbulb_line = 0
+    app.draw()
+    cx := ed.x + ed._gutter_w() - ed._fold_w() / 2 - 4
+    yellow := window.hex("#ffcc00") % 16777216
+    found := false
+    for yy: Int in (ed.y)..(ed.y + lh) {
+        if app.win.pixel(cx, yy) == yellow { found = true }
+    }
+    test.assert_true(found)
+    e := window.Event("mouse_down")
+    e.button = 1
+    e.clicks = 1
+    e.x = cx
+    e.y = ed.y + lh / 2
+    app.dispatch(e)
+    test.assert_eq(got, [0])
+    test.assert_false(ed.folded_at(0))
+    app.close()
+}
+
+// Scrollbars: a tall text gets a vertical bar (a press below the thumb:
+// there; the thumb dragged), a wide one a horizontal bar; none when it
+// fits; a problem's tick on the vertical one.
+define test_scrollbars() -> void {
+    if not window.available() { return }
+    text := ""
+    for i: Int in 0..200 { text = text + "line " + String(i) + "\n" }
+    ed := editor.CodeEditor(text)
+    app := new_app(ed)
+    lh := ed._line_h()
+    v := ed._vbar()
+    test.assert_true(v.length() == 4)
+    test.assert_eq(ed._hbar().length(), 0)                    // (no line wider than the view)
+    // A press near the track's bottom: the view near the end.
+    bx := Int(v[0]) + 2
+    down := window.Event("mouse_down")
+    down.button = 1
+    down.clicks = 1
+    down.x = bx
+    down.y = Int(v[1]) + Int(v[3]) - 3
+    app.dispatch(down)
+    test.assert_true(ed.top > 150)
+    // Dragged back to the top.
+    mv := window.Event("mouse_move")
+    mv.x = bx
+    mv.y = Int(v[1])
+    mv.left = true
+    app.dispatch(mv)
+    up := window.Event("mouse_up")
+    up.button = 1
+    up.x = bx
+    up.y = Int(v[1])
+    app.dispatch(up)
+    test.assert_eq(ed.top, 0)
+    test.assert_eq(ed.cursor.line, 0)                        // (the bar's: the cursor didn't move)
+    // A short text: none.
+    ed.set_text("a\nb\n")
+    test.assert_eq(ed._vbar().length(), 0)
+    // A wide line: the horizontal bar; dragged: scrolled sideways.
+    long := ""
+    for i: Int in 0..300 { long = long + "x" }
+    ed.set_text(long + "\n")
+    h := ed._hbar()
+    test.assert_eq(h.length(), 4)
+    down.x = Int(h[0]) + Int(h[2]) - 3
+    down.y = Int(h[1]) + 2
+    app.dispatch(down)
+    up.x = down.x
+    up.y = down.y
+    app.dispatch(up)
+    test.assert_true(ed.scroll_x > 0)
+    ed.wrap = true
+    test.assert_eq(ed._hbar().length(), 0)                    // (wrapping: nothing to scroll sideways)
+    ed.wrap = false
+    // A problem's tick on the vertical bar (red).
+    ed.set_text(text)
+    ed.set_marks([editor.Mark(100, 0, "bad")])
+    app.draw()
+    v = ed._vbar()
+    total := ed.row_count()
+    ty := Int(v[1]) + Int(v[3]) * 100 / total
+    test.assert_eq(app.win.pixel(Int(v[0]) + Int(v[2]) - 2, ty), ed._mark_color("error") % 16777216)
     app.close()
 }

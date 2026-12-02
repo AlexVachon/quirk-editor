@@ -564,6 +564,13 @@ struct CodeEditor : ui.Widget {
     _ranges_key: Int
     breakpoints: List        // the lines with a breakpoint (red dots at the gutter's left; they move with edits), sorted
     stopped_line: Int        // the line a debugged program is paused at (a yellow arrow and band; -1: none)
+    lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
+    scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
+    _sb_drag: String         // the bar's thumb being dragged: "v", "h", "" none
+    _sb_grab: Int            // where in the thumb it was taken (px)
+    _widest: Int             // the widest line's columns (the horizontal bar), for _widest_key
+    _widest_key: Int
+    on_lightbulb: Callable   // on_lightbulb(editor, line): the lightbulb clicked
     on_breakpoint: Callable  // on_breakpoint(editor, line): the gutter's left edge clicked (toggle one there)
     _wrows: List             // wrapping: the rows shown — [line, start col, end col, first of its line, last of its line]
     _wfirst: List            // wrapping: each line's first row (a folded line: its fold's line's)
@@ -682,6 +689,13 @@ struct CodeEditor : ui.Widget {
         self._ranges_key = -1
         self.breakpoints = []
         self.stopped_line = -1
+        self.lightbulb_line = -1
+        self.scrollbars = true
+        self._sb_drag = ""
+        self._sb_grab = 0
+        self._widest = 0
+        self._widest_key = -1
+        self.on_lightbulb = null
         self.on_breakpoint = null
         self._wrows = []
         self._wfirst = []
@@ -1618,7 +1632,7 @@ struct CodeEditor : ui.Widget {
 
     // The columns a row holds (wrapping): the text's width, a cell kept for the cursor.
     define _wrap_cols(self) -> Int {
-        w := self.width - self._gutter_w() - 8 - self._char_w()
+        w := self.width - self._gutter_w() - 8 - self._char_w() - self._sb_w()
         cols := Int(Double(w) / self._char_wf())
         return cols < 10 ? 10 : cols
     }
@@ -2738,7 +2752,7 @@ struct CodeEditor : ui.Widget {
         if self._card_box.length() > 0 and self._in_card(px, py) { return "arrow" }
         if self._in_comp(px, py) { return "arrow" }
         if self._finding() and self.find_bar.contains(px, py) { return "arrow" }
-        if px < self.x + self._gutter_w() { return "arrow" }
+        if px < self.x + self._gutter_w() or self._on_bar(px, py) { return "arrow" }
         lw := self.link_word()
         if lw.length() > 0 {
             w := self.word_at(px, py)
@@ -3508,6 +3522,173 @@ struct CodeEditor : ui.Widget {
         win.unclip()
     }
 
+    // ----- scrollbars -----
+
+    // The bars' thickness (0: none).
+    define _sb_w(self) -> Int {
+        return self.scrollbars ? _max(8, self._char_w()) : 0
+    }
+
+    // The widest line's columns (worked out again after an edit).
+    define _widest_cols(self) -> Int {
+        if self._widest_key != self._rows_gen {
+            w := 0
+            for i: Int in 0..self.buffer.line_count() {
+                v := self._vcol(i, self.buffer.line(i).length())
+                if v > w { w = v }
+            }
+            self._widest = w
+            self._widest_key = self._rows_gen
+        }
+        return self._widest
+    }
+
+    // The vertical bar: [x, y, w, h] of its track ([] when everything fits).
+    define _vbar(self) -> List {
+        if not self.scrollbars or self.width <= 0 { return [] }
+        rows := self.row_count()
+        if rows <= self._rows_visible() and self.top == 0 { return [] }
+        w := self._sb_w()
+        h := self.height - (self._hbar().length() > 0 ? w : 0)
+        return [self.x + self.width - w, self.y, w, h]
+    }
+
+    // The horizontal bar: [x, y, w, h] ([] when nothing is wider than the view, or it wraps).
+    define _hbar(self) -> List {
+        if not self.scrollbars or self.width <= 0 or self._wrapping() { return [] }
+        view := self.width - self._gutter_w() - 4 - self._sb_w()
+        if self._col_x(self._widest_cols()) + 2 * self._char_w() <= view and self.scroll_x == 0 { return [] }
+        w := self._sb_w()
+        return [self.x + self._gutter_w(), self.y + self.height - w, self.width - self._gutter_w() - w, w]
+    }
+
+    // The vertical thumb in its track: [y, h]; and the rows it stands for.
+    define _vthumb(self, bar: List) -> List {
+        h: Int = bar[3]
+        visible := self._rows_visible()
+        total := _max(1, self.row_count() + visible - 1)        // (the last row can be the top one)
+        th := _max(20, h * visible / total)
+        if th > h { th = h }
+        span := _max(1, total - visible)
+        return [Int(bar[1]) + (h - th) * _min(self.top, span) / span, th, span]
+    }
+
+    define _hthumb(self, bar: List) -> List {
+        w: Int = bar[2]
+        view := self.width - self._gutter_w() - 4 - self._sb_w()
+        content := _max(view + 1, self._col_x(self._widest_cols()) + 2 * self._char_w())
+        tw := _max(20, w * view / content)
+        if tw > w { tw = w }
+        span := _max(1, content - view)
+        return [Int(bar[0]) + (w - tw) * _min(self.scroll_x, span) / span, tw, span]
+    }
+
+    define _draw_scrollbars(self, win: window.Window, t: ui.Theme) -> void {
+        win.clip(self.x, self.y, self.width, self.height)
+        near := self.hovered or self._sb_drag != ""
+        ink := ui.mix(self._color("text"), self._color("background"), near ? 28 : 14)
+        v := self._vbar()
+        if v.length() > 0 {
+            x: Int = v[0]
+            h: Int = v[3]
+            w: Int = v[2]
+            total := _max(1, self.row_count())
+            // (the overview: problems, matches, the cursor, where they are in the file)
+            for x0 in self.marks {
+                m: Mark = x0
+                my := Int(v[1]) + h * self.row_of(m.line) / total
+                win.rect(x + w / 2, my, w / 2, 2, self._mark_color(m.level))
+            }
+            for x0 in self.matches {
+                f: Found = x0
+                my := Int(v[1]) + h * self.row_of(f.start.line) / total
+                win.rect(x, my, w / 2, 2, self._find_color("find_match", "#623315"))
+            }
+            cy := Int(v[1]) + h * self.row_of_pos(self.cursor) / total
+            win.rect(x, cy, w, 2, ui.mix(self._color("cursor"), self._color("background"), 30))
+            th := self._vthumb(v)
+            win.round_rect(Double(x + 1), Double(Int(th[0])), Double(w - 2), Double(Int(th[1])), Double(w / 3), ink)
+        }
+        hb := self._hbar()
+        if hb.length() > 0 {
+            th := self._hthumb(hb)
+            win.round_rect(Double(Int(th[0])), Double(Int(hb[1]) + 1), Double(Int(th[1])), Double(Int(hb[3]) - 2), Double(Int(hb[3]) / 3), ink)
+        }
+        win.unclip()
+    }
+
+    // A press on a bar: its thumb taken (a press beside it: the thumb there first). True when it was on one.
+    define _sb_press(self, px: Int, py: Int) -> Bool {
+        v := self._vbar()
+        if v.length() > 0 and px >= Int(v[0]) and py >= Int(v[1]) and py < Int(v[1]) + Int(v[3]) {
+            th := self._vthumb(v)
+            if py < Int(th[0]) or py >= Int(th[0]) + Int(th[1]) {
+                self._sb_drag = "v"
+                self._sb_grab = Int(th[1]) / 2
+                self._sb_move(px, py)
+            } else {
+                self._sb_drag = "v"
+                self._sb_grab = py - Int(th[0])
+            }
+            return true
+        }
+        hb := self._hbar()
+        if hb.length() > 0 and py >= Int(hb[1]) and px >= Int(hb[0]) and px < Int(hb[0]) + Int(hb[2]) {
+            th := self._hthumb(hb)
+            if px < Int(th[0]) or px >= Int(th[0]) + Int(th[1]) {
+                self._sb_drag = "h"
+                self._sb_grab = Int(th[1]) / 2
+                self._sb_move(px, py)
+            } else {
+                self._sb_drag = "h"
+                self._sb_grab = px - Int(th[0])
+            }
+            return true
+        }
+        return false
+    }
+
+    // The thumb dragged to (px, py): the view there.
+    define _sb_move(self, px: Int, py: Int) -> void {
+        if self._sb_drag == "v" {
+            v := self._vbar()
+            if v.length() == 0 { return }
+            th := self._vthumb(v)
+            room := _max(1, Int(v[3]) - Int(th[1]))
+            at := _min(_max(0, py - self._sb_grab - Int(v[1])), room)
+            self.top = Int(th[2]) * at / room
+            most := self.row_count() - 1
+            if self.top > most { self.top = _max(0, most) }
+        } elif self._sb_drag == "h" {
+            hb := self._hbar()
+            if hb.length() == 0 { return }
+            th := self._hthumb(hb)
+            room := _max(1, Int(hb[2]) - Int(th[1]))
+            at := _min(_max(0, px - self._sb_grab - Int(hb[0])), room)
+            self.scroll_x = Int(th[2]) * at / room
+        }
+    }
+
+    // On a bar (the pointer's an arrow there).
+    define _on_bar(self, px: Int, py: Int) -> Bool {
+        v := self._vbar()
+        if v.length() > 0 and px >= Int(v[0]) { return true }
+        hb := self._hbar()
+        return hb.length() > 0 and py >= Int(hb[1]) and px >= Int(hb[0])
+    }
+
+    // A small lightbulb in the gutter's fold column (quick fixes on this line).
+    define _draw_lightbulb(self, win: window.Window, y: Int, lh: Int) -> void {
+        cw := self._char_w()
+        cx := Double(self.x + self._gutter_w() - self._fold_w() / 2 - 4)
+        r := Double(_max(3, lh / 5))
+        top := Double(y) + Double(lh) / 2.0 - r * 0.6
+        ink := self._find_color("lightbulb", "#ffcc00")
+        win.smooth_circle(cx, top, r, ink)
+        win.rect(Int(cx - r * 0.45), Int(top + r * 0.6), Int(r * 0.9) + 1, Int(r * 0.9) + 1, ink)
+        win.rect(Int(cx - r * 0.45), Int(top + r * 1.7), Int(r * 0.9) + 1, 1, ui.mix(ink, self._color("gutter"), 40))
+    }
+
     // A breakpoint's red dot (a faint one where the mouse could put one) and
     // the paused line's yellow arrow, at the gutter's left edge.
     define _draw_debug_marks(self, win: window.Window, i: Int, y: Int, lh: Int) -> void {
@@ -3733,7 +3914,11 @@ struct CodeEditor : ui.Widget {
                 num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
                 self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
             }
-            if fold_starts != null and first_row { self._draw_fold_arrow(win, i, y, lh, fold_starts) }
+            if i == self.lightbulb_line and first_row {
+                self._draw_lightbulb(win, y, lh)
+            } elif fold_starts != null and first_row {
+                self._draw_fold_arrow(win, i, y, lh, fold_starts)
+            }
             if wrapping {
                 // (this row's piece only: the next piece's text isn't drawn after it)
                 end_x := last_row ? self.x + self.width : text_x + self._col_x(self._vcol(i, Int(seg[2]))) - self.scroll_x
@@ -3826,6 +4011,7 @@ struct CodeEditor : ui.Widget {
         if not self.focused { self._ctrl = false }          // (its key_up went elsewhere)
         self._draw_link(win, t)
         self._draw_sticky(win, t)
+        self._draw_scrollbars(win, t)
         self._draw_card(win, t)
         self._draw_signature(win, t)
         self._draw_completions(win, t)
@@ -3954,6 +4140,11 @@ struct CodeEditor : ui.Widget {
             }
         }
         if e.kind == "mouse_down" { self._sig = null }
+        if self._sb_drag != "" and (e.kind == "mouse_move" or e.kind == "mouse_up") {
+            if e.kind == "mouse_move" { self._sb_move(e.x, e.y) } else { self._sb_drag = "" }
+            return true
+        }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._sb_press(e.x, e.y) { return true }
         if e.kind == "mouse_down" and e.button == 1 and self._sticky.length() > 0 and self.contains(e.x, e.y) and
            e.y < self.y + self._sticky.length() * self._line_h() and e.x >= self.x + self._gutter_w() {
             // A pinned line clicked: the cursor on it, it where it's drawn.
@@ -3998,6 +4189,8 @@ struct CodeEditor : ui.Widget {
                 amount := e.dx != 0 ? e.dx : e.dy
                 self.scroll_x = self.scroll_x - amount * self._char_w() * 4
                 if self.scroll_x < 0 { self.scroll_x = 0 }
+                most := _max(0, self._col_x(self._widest_cols()) + 2 * self._char_w() - (self.width - self._gutter_w() - 4 - self._sb_w()))
+                if self.scroll_x > most { self.scroll_x = most }
             } else {
                 self.scroll_by(-e.dy * 3)
             }
@@ -4008,6 +4201,14 @@ struct CodeEditor : ui.Widget {
 
     // A click on a fold arrow (the gutter's right) or a folded line's ⋯: folded / unfolded.
     define _fold_click(self, px: Int, py: Int) -> Bool {
+        if self.on_lightbulb != null and self.lightbulb_line >= 0 and not self.folding {
+            gw0 := self._gutter_w()
+            line0 := self._line_of_row(self.top + (py - self.y) / self._line_h())
+            if line0 == self.lightbulb_line and px >= self.x + gw0 - 2 * self._char_w() and px < self.x + gw0 {
+                self.on_lightbulb(self, line0)
+                return true
+            }
+        }
         if self.on_breakpoint != null and px < self.x + 2 * self._char_w() {
             line := self._line_of_row(self.top + (py - self.y) / self._line_h())
             if line >= 0 and line < self.buffer.line_count() {
@@ -4020,6 +4221,10 @@ struct CodeEditor : ui.Widget {
         if line < 0 or line >= self.buffer.line_count() { return false }
         gw := self._gutter_w()
         if px >= self.x + gw - self._fold_w() - 6 and px < self.x + gw {
+            if line == self.lightbulb_line and self.on_lightbulb != null {
+                self.on_lightbulb(self, line)                   // (the lightbulb: its fixes, not the fold)
+                return true
+            }
             return self.toggle_fold(line)
         }
         if self.folded_at(line) {
