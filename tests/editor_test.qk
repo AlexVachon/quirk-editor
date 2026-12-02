@@ -1597,3 +1597,32 @@ define test_scrollbars() -> void {
     test.assert_eq(app.win.pixel(Int(v[0]) + Int(v[2]) - 2, ty), ed._mark_color("error") % 16777216)
     app.close()
 }
+
+// The bracket at the cursor and its pair (strings' and comments' brackets
+// not counted); the word at the cursor's other uses, or a server's, shaded.
+define test_brackets_and_occurrences() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("define f(a: Int) -> Int {\n    s := \"(\"  // )\n    return g(a) + a\n}\n", syntax.quirk())
+    app := new_app(ed)
+    ed.move_to(P(0, 24))                                       // (after "{": the one before the cursor)
+    test.assert_eq(String(ed.matching_bracket()), String([P(0, 24), P(3, 0)]))
+    ed.move_to(P(0, 8))                                        // (on "(")
+    test.assert_eq(String(ed.matching_bracket()), String([P(0, 8), P(0, 15)]))
+    ed.move_to(P(2, 12))                                       // (on g's "(": the string's "(" and the comment's ")" skipped)
+    test.assert_eq(String(ed.matching_bracket()), String([P(2, 12), P(2, 14)]))
+    ed.move_to(P(1, 4))
+    test.assert_true(ed.matching_bracket() == null)
+    // Word uses: "a" is too short; "return": one use (none shaded); a server's set: those.
+    ed.word_occurrences = true
+    ed.move_to(P(2, 6))
+    test.assert_eq(ed._occurrences_now(0, 3).length(), 0)
+    ed.set_text("x := count + 1\ncount = count * 2\n")
+    ed.move_to(P(1, 2))
+    test.assert_eq(String(ed._occurrences_now(0, 1)), String([[0, 5, 10], [1, 0, 5], [1, 8, 13]]))
+    ed.set_occurrences([[1, 0, 5]])
+    test.assert_eq(String(ed._occurrences_now(0, 1)), String([[1, 0, 5]]))
+    ed.select(P(1, 0), P(1, 3))
+    test.assert_eq(ed._occurrences_now(0, 1).length(), 0)       // (text selected: none)
+    app.draw()
+    app.close()
+}

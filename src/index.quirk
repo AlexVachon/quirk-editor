@@ -566,6 +566,12 @@ struct CodeEditor : ui.Widget {
     stopped_line: Int        // the line a debugged program is paused at (a yellow arrow and band; -1: none)
     lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
     scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
+    bracket_match: Bool      // the bracket at the cursor and its pair boxed
+    occurrences: List        // [line, start, end]: the uses of the name at the cursor, shaded (set_occurrences)
+    word_occurrences: Bool   // with none set: the same word's whole-word uses (no language server's)
+    _bm_key: String          // what _bm (the bracket pair) was found for
+    _bm: List
+    _occ_key: String
     _sb_drag: String         // the bar's thumb being dragged: "v", "h", "" none
     _sb_grab: Int            // where in the thumb it was taken (px)
     _widest: Int             // the widest line's columns (the horizontal bar), for _widest_key
@@ -691,6 +697,12 @@ struct CodeEditor : ui.Widget {
         self.stopped_line = -1
         self.lightbulb_line = -1
         self.scrollbars = true
+        self.bracket_match = true
+        self.occurrences = []
+        self.word_occurrences = false
+        self._bm_key = ""
+        self._bm = []
+        self._occ_key = ""
         self._sb_drag = ""
         self._sb_grab = 0
         self._widest = 0
@@ -762,6 +774,7 @@ struct CodeEditor : ui.Widget {
         self.line_colors = []
         self.highlights = []
         self._sig = null
+        self.occurrences = []
         self._rows_gen = self._rows_gen + 1
         self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
@@ -1211,6 +1224,7 @@ struct CodeEditor : ui.Widget {
         if self.search_text != "" { self._find_all() }
         self._fix_folds(d, self.buffer.line_count() - self._line_count)
         self._rows_gen = self._rows_gen + 1                 // (wrapping: the rows again — a typed group keeps its version)
+        self.occurrences = []                               // (a server's: their places moved; asked again)
         self._shift_marks(d)
         self._hover_at = null
         self._hover_text = ""
@@ -3522,6 +3536,102 @@ struct CodeEditor : ui.Widget {
         win.unclip()
     }
 
+    // ----- brackets, occurrences -----
+
+    ---
+    The bracket next to the cursor (the one after it, else the one before)
+    and its pair: [Pos, Pos], null when there's none — brackets in strings
+    and comments (the colours say) don't count; at most 2000 lines away.
+    ---
+    define matching_bracket(self) -> List {
+        key := String(self._rows_gen) + "|" + String(self.cursor.line) + ":" + String(self.cursor.col)
+        if key == self._bm_key { return self._bm.length() > 0 ? self._bm : null }
+        self._bm_key = key
+        self._bm = []
+        c := self.cursor
+        line := self.buffer.line(c.line)
+        at := -1
+        if c.col < line.length() and "()[]{}".contains(line[c.col]) and self._code_at(c.line, c.col) { at = c.col }
+        elif c.col > 0 and "()[]{}".contains(line[c.col - 1]) and self._code_at(c.line, c.col - 1) { at = c.col - 1 }
+        if at < 0 { return null }
+        ch := line[at]
+        opens := "([{"
+        closes := ")]}"
+        k := opens.find(ch, 0)
+        forward := k >= 0
+        want := forward ? closes[k] : opens[closes.find(ch, 0)]
+        depth := 0
+        l := c.line
+        col := at
+        steps := 0
+        while l >= 0 and l < self.buffer.line_count() and steps < 2000 {
+            text := self.buffer.line(l)
+            i := l == c.line ? col : (forward ? 0 : text.length() - 1)
+            while i >= 0 and i < text.length() {
+                x := text[i]
+                if (x == ch or x == want) and self._code_at(l, i) {
+                    if x == ch { depth = depth + 1 } else { depth = depth - 1 }
+                    if depth == 0 {
+                        self._bm = [Pos(c.line, at), Pos(l, i)]
+                        return self._bm
+                    }
+                }
+                i = forward ? i + 1 : i - 1
+            }
+            l = forward ? l + 1 : l - 1
+            steps = steps + 1
+        }
+        return null
+    }
+
+    // (line, col) is code, not a string's or a comment's (the colours say).
+    define _code_at(self, line: Int, col: Int) -> Bool {
+        for tk in self.highlighter.tokens(self.buffer.lines, line) {
+            t: syntax.Token = tk
+            if col >= t.start and col < t.end {
+                return not (t.kind == "string" or t.kind == "comment" or t.kind == "doc" or t.kind == "escape")
+            }
+        }
+        return true
+    }
+
+    --- The uses of the name at the cursor ([line, start col, end col] each, a language server's), shaded. ---
+    define set_occurrences(self, places: List) -> void {
+        self.occurrences = places
+    }
+
+    // The uses to shade now: those set, else (word_occurrences) the word
+    // at the cursor's whole-word uses in the rows shown — none while text is selected.
+    define _occurrences_now(self, first: Int, last: Int) -> List {
+        if self.has_selection() { return [] }
+        if self.occurrences.length() > 0 { return self.occurrences }
+        if not self.word_occurrences { return [] }
+        line := self.buffer.line(self.cursor.line)
+        a := self.cursor.col
+        b := a
+        while a > 0 and _is_word(line[a - 1]) { a = a - 1 }
+        while b < line.length() and _is_word(line[b]) { b = b + 1 }
+        if b - a < 2 { return [] }
+        word := line.substring(a, b)
+        if word[0] >= "0" and word[0] <= "9" { return [] }
+        out := []
+        for i: Int in first..(last + 1) {
+            if i >= self.buffer.line_count() { break }
+            t := self.buffer.line(i)
+            from := 0
+            while true {
+                k := t.find(word, from)
+                if k < 0 { break }
+                e := k + word.length()
+                if (k == 0 or not _is_word(t[k - 1])) and (e >= t.length() or not _is_word(t[e])) and self._code_at(i, k) {
+                    out.append([i, k, e])
+                }
+                from = k + 1
+            }
+        }
+        return out.length() > 1 ? out : []
+    }
+
     // ----- scrollbars -----
 
     // The bars' thickness (0: none).
@@ -3854,6 +3964,12 @@ struct CodeEditor : ui.Widget {
         wrapping := self._wrapping()
         if wrapping { self._layout() }
         keep_sx := self.scroll_x
+        // (the name at the cursor's uses, shaded; the bracket there and its pair, boxed)
+        occ := self._occurrences_now(first, self._line_of_row(self.top + rows))
+        oi := 0
+        occ_bg := ui.mix(self._color("selection"), self._color("background"), 45)      // (the theme's, light or dark)
+        bm: List = self.bracket_match and not has_sel ? self.matching_bracket() : null
+        bm_ink := self._color("gutter_text")
         saved := [0, 0, 0, 0, 0]
         while r < rows {
             y := self.y + r * lh
@@ -3951,6 +4067,24 @@ struct CodeEditor : ui.Widget {
                     is_cur := has_sel and f.start.same(sel_s) and f.end.same(sel_e)
                     win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, is_cur ? find_cur : find_bg)
                     mi = mi + 1
+                }
+            }
+            while oi < occ.length() and Int((occ[oi] as List)[0]) < i { oi = oi + 1 }
+            ok := oi
+            while ok < occ.length() and Int((occ[ok] as List)[0]) == i {
+                o: List = occ[ok]
+                a := self._vcol(i, Int(o[1]))
+                b := self._vcol(i, Int(o[2]))
+                win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, occ_bg)
+                ok = ok + 1
+            }
+            if bm != null {
+                for x0 in bm {
+                    bp: Pos = x0
+                    if bp.line == i {
+                        a := self._vcol(i, bp.col)
+                        win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(a + 1) - self._col_x(a), lh, bm_ink, fill=false)
+                    }
                 }
             }
             if has_sel and i >= sel_s.line and i <= sel_e.line and self.match_index() < 0 {
