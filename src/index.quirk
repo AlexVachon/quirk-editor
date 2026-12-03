@@ -529,6 +529,7 @@ struct CodeEditor : ui.Widget {
     cursor: Pos
     anchor: Pos
     top: Int                 // the first row shown (a line, unless there are spacers: row_of)
+    _center_next: Bool       // move_to(center=true) before the editor had a size: centred at its first draw
     scroll_x: Int
     tab_size: Int
     on_change: Callable
@@ -642,6 +643,7 @@ struct CodeEditor : ui.Widget {
         self.cursor = Pos(0, 0)
         self.anchor = Pos(0, 0)
         self.top = 0
+        self._center_next = false
         self.scroll_x = 0
         self.tab_size = 4
         self.on_change = null
@@ -896,18 +898,45 @@ struct CodeEditor : ui.Widget {
     }
 
     --- Put the cursor at `p`; `keep`: keep the other end of the selection where it is. ---
-    define move_to(self, p: Pos, keep: Bool = false) -> void {
+    ---
+    The cursor to `p` (`keep`: the selection's other end stays), scrolled
+    to. `center`: a jump (go to definition, a search result) — when its
+    line isn't on the screen it's put in the middle of it, as VS Code
+    does, not at the edge; an editor not laid out yet does that once it
+    has a size.
+    ---
+    define move_to(self, p: Pos, keep: Bool = false, center: Bool = false) -> void {
         self.cursor = self.buffer.clamp(p)
         if not keep { self.anchor = self.cursor.copy() }
         self.buffer.seal()
-        self._scroll_to_cursor()
+        if center { self._center_cursor() } else { self._scroll_to_cursor() }
         if self.on_cursor != null { self.on_cursor(self) }
     }
 
-    define select(self, a: Pos, b: Pos) -> void {
+    // The cursor's line in the middle of the screen, if it isn't on it already.
+    define _center_cursor(self) -> void {
+        self._reveal(self.cursor.line)
+        if self.height <= 0 {
+            self._center_next = true                       // (no size yet: at the first draw)
+            return
+        }
+        self._center_next = false
+        rows := self._rows_visible()
+        row := self.row_of_pos(self.cursor)
+        if row < self.top or row >= self.top + rows {
+            self.top = row - rows / 2
+            max_top := self.row_count() - 1
+            if self.top > max_top { self.top = max_top }
+            if self.top < 0 { self.top = 0 }
+        }
+        self._scroll_to_cursor()                           // (sideways too; the line's shown now: top stays)
+    }
+
+    --- `a` to `b` selected (the cursor at `b`), scrolled to — `center`: as move_to's. ---
+    define select(self, a: Pos, b: Pos, center: Bool = false) -> void {
         self.anchor = self.buffer.clamp(a)
         self.cursor = self.buffer.clamp(b)
-        self._scroll_to_cursor()
+        if center { self._center_cursor() } else { self._scroll_to_cursor() }
         if self.on_cursor != null { self.on_cursor(self) }
     }
 
@@ -4497,6 +4526,7 @@ struct CodeEditor : ui.Widget {
     }
 
     define draw(self, win: window.Window, t: ui.Theme) -> void {
+        if self._center_next and self.height > 0 { self._center_cursor() }
         lh := self._line_h()
         cw := self._char_w()
         gw := self._gutter_w()

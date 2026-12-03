@@ -1710,6 +1710,35 @@ define test_snippet_from_completion() -> void {
     test.assert_eq(ed2.cursor.col, 8)
 }
 
+// ───── jumps: centred ─────
+
+// move_to(center=true): a line off the screen comes to its middle (not its
+// edge); one on it stays where it is; an editor without a size yet centres
+// it at its first draw.
+define test_move_to_center() -> void {
+    if not window.available() { return }
+    lines := []
+    for i: Int in 0..300 { lines.append("line " + String(i)) }
+    text := "\n".join(lines)
+    ed := editor.CodeEditor(text)
+    app := new_app(ed)
+    rows := ed._rows_visible()
+    test.assert_true(rows > 4)
+    ed.move_to(editor.Pos(200, 0), center=true)
+    test.assert_eq(ed.top, 200 - rows / 2)
+    ed.move_to(editor.Pos(202, 0), center=true)                     // (on the screen: no scroll)
+    test.assert_eq(ed.top, 200 - rows / 2)
+    ed.move_to(editor.Pos(10, 0))                                   // (a plain move: at the edge, as before)
+    test.assert_eq(ed.top, 10)
+    // Not laid out yet (a file just opened): centred once it's drawn.
+    ed2 := editor.CodeEditor(text)
+    ed2.move_to(editor.Pos(150, 0), center=true)
+    app2 := new_app(ed2)
+    app2.draw()
+    test.assert_eq(ed2.top, 150 - ed2._rows_visible() / 2)
+    test.assert_eq(ed2.cursor.line, 150)
+}
+
 // ───── the peek ─────
 
 define test_change_click_and_peek() -> void {
