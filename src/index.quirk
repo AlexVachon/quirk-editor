@@ -2786,7 +2786,7 @@ struct CodeEditor : ui.Widget {
         start := item.start >= 0 ? item.start : at.col
         if start > self.cursor.col { start = self.cursor.col }
         self.close_completions()
-        if item.kind == "snippet" {
+        if item.kind == "snippet" or item.snippet {
             self.insert_snippet(item.insert, Pos(self.cursor.line, start))       // (its places to Tab through)
             return true
         }

@@ -26,8 +26,9 @@ struct CompletionItem {
     doc: String
     data: Any
     resolved: Bool
+    snippet: Bool            // `insert` is a snippet (its $1 / ${1:x} / $0 places), whatever its kind
 
-    define __init(self, label: String, kind: String = "text", detail: String = "", insert: String = "", start: Int = -1, filter: String = "", doc: String = "", data: Any = null) -> void {
+    define __init(self, label: String, kind: String = "text", detail: String = "", insert: String = "", start: Int = -1, filter: String = "", doc: String = "", data: Any = null, snippet: Bool = false) -> void {
         self.label = label
         self.kind = kind
         self.detail = detail
@@ -37,6 +38,7 @@ struct CompletionItem {
         self.doc = doc
         self.data = data
         self.resolved = false
+        self.snippet = snippet
     }
 
     define __str(self) -> String {

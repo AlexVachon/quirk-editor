@@ -1697,6 +1697,17 @@ define test_snippet_from_completion() -> void {
     test.assert_eq(ed.text(), "x\nfn(x) => ")
     test.assert_eq(ed.selected_text(), "x")
     app.draw()                                               // (its places boxed)
+    // A method's whole declaration (a language server's: snippet, kind "method"), indented as the line.
+    ed2 := editor.CodeEditor("struct A : B {\n    \n}\n")
+    app2 := new_app(ed2)
+    ed2.on_complete = fn(e, at, trigger) { }
+    ed2.move_to(editor.Pos(1, 4))
+    _type(ed2, "dr")
+    ed2.show_completions(editor.Pos(1, 4), [editor.CompletionItem("draw", kind="method", insert=S("define draw(self) -> void {\n\t%0\n}"), snippet=true)])
+    key(app2, "return")
+    test.assert_eq(ed2.text(), "struct A : B {\n    define draw(self) -> void {\n        \n    }\n}\n")
+    test.assert_eq(ed2.cursor.line, 2)
+    test.assert_eq(ed2.cursor.col, 8)
 }
 
 // ───── the peek ─────
