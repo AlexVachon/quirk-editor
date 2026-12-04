@@ -10,7 +10,8 @@ from typing.collections.list use { List }
 ---
 One row of the card. `kind`: "text" (the docs), "code" (a code block,
 monospaced), "rule" (a line across), "gap" (space between blocks). `runs`:
-[text, color, weight, mono] pieces drawn one after the other; `icon` a
+[text, color, weight, mono, chip] pieces drawn one after the other (`chip`:
+inline code, on a box of its own); `icon` a
 colour for a square in front (a problem's level; -1: none); `w`, `h` its
 size in pixels.
 ---
@@ -173,6 +174,9 @@ define _unescape(s: String) -> String {
     return out
 }
 
+// Room on each side of inline code, for its box.
+CHIP_PAD := 4
+
 ---
 Lays a card out at `width` pixels: what `CardStyle` says about colours and
 fonts, the rows of a problem (`mark_message`, `mark_color`; "" for none)
@@ -196,15 +200,17 @@ struct CardStyle {
     }
 
     define ink(self, kind: String) -> Int {
+        if kind == "code" { return self.theme.text }      // (inline code: the text's colour, its box sets it apart)
         return self.color(kind)
     }
 
     define text_h(self) -> Int {
-        return self.theme.line() + 3
+        return self.theme.line() + 7                 // (room between the lines: easier to read)
     }
 
-    define piece_w(self, text: String, weight: String, mono: Bool) -> Int {
-        return mono ? text.length() * self.mono_w : self.theme.text_w(text, weight)
+    define piece_w(self, text: String, weight: String, mono: Bool, chip: Bool = false) -> Int {
+        w := mono ? text.length() * self.mono_w : self.theme.text_w(text, weight)
+        return chip ? w + 2 * CHIP_PAD : w
     }
 }
 
@@ -235,12 +241,12 @@ define card_rows(style: CardStyle, mark_message: String, mark_color: Int, markdo
             prev = "rule"
             continue
         }
-        if prev != "" and prev != "rule" { rows.append(CardRow("gap", 6)) }
+        if prev != "" and prev != "rule" { rows.append(CardRow("gap", 8)) }
         lines: List = block[2]
         if kind == "code" {
             rows.append_all(_code_rows(style, String(block[1]), lines, width))
         } else {
-            for l in lines {
+            for l in reflow(lines) {
                 rows.append_all(_wrap_pieces(style, inline_pieces(String(l)), width))
             }
         }
@@ -252,6 +258,49 @@ define card_rows(style: CardStyle, mark_message: String, mark_color: Int, markdo
         rows.pop()
     }
     return rows
+}
+
+---
+A paragraph's lines joined where the text just runs on (a docstring's
+lines are wrapped where its source was, not where the card is): a line
+stays its own when it starts a list item (`- `, `* `, `1. `), a heading or
+a quote, when it or the one before is indented (an example) — but a line
+indented under a list item carries it on — or when the one before ends
+on purpose (two spaces, `\`).
+---
+define reflow(lines: List) -> List {
+    out := []
+    for x in lines {
+        l := String(x)
+        t := l.trim()
+        if out.length() == 0 {
+            out.append(l)
+            continue
+        }
+        prev := String(out[out.length() - 1])
+        p := prev.trim()
+        indent := l.length() - l.lstrip().length()
+        p_indent := prev.length() - prev.lstrip().length()
+        in_item := _starts_item(p)
+        // (onto a paragraph line: an unindented one; onto a list item: one indented under it)
+        runs_on := in_item ? (indent >= 2 and indent < 4) : (indent < 2 and p_indent < 2)
+        if p.startswith("#") or p.startswith("|") or prev.endswith("  ") or prev.endswith("\\") { runs_on = false }
+        if _starts_item(t) or t.startswith("#") or t.startswith(">") or t.startswith("|") { runs_on = false }
+        if runs_on {
+            out[out.length() - 1] = prev.rstrip() + " " + l.lstrip()
+        } else {
+            out.append(l)
+        }
+    }
+    return out
+}
+
+// "- x", "* x", "• x", "+ x", "12. x".
+define _starts_item(t: String) -> Bool {
+    if t.startswith("- ") or t.startswith("* ") or t.startswith("• ") or t.startswith("+ ") { return true }
+    i := 0
+    while i < t.length() and t[i] >= "0" and t[i] <= "9" { i = i + 1 }
+    return i > 0 and i + 1 < t.length() and (t[i] == "." or t[i] == ")") and t[i + 1] == " "
 }
 
 // A code block's rows: each line in the colours of its language (the
@@ -304,9 +353,9 @@ define _code_rows(style: CardStyle, lang: String, lines: List, width: Int) -> Li
 // longer than a row: at a character).
 define _wrap_pieces(style: CardStyle, pieces: List, width: Int) -> List {
     t := style.theme
-    words := []                                   // [text, style] each a word or the spaces after it
-    for p in pieces {
-        piece: List = p
+    words := []                                   // [text, style, piece] each a word or the spaces after it
+    for pi: Int in 0..pieces.length() {
+        piece: List = pieces[pi]
         text := String(piece[0])
         kind := String(piece[1])
         if t.font == null { text = text.replace("•", "-") }      // (the built-in font has no bullet)
@@ -314,12 +363,12 @@ define _wrap_pieces(style: CardStyle, pieces: List, width: Int) -> List {
         for i: Int in 0..text.length() {
             c := text[i]
             if c == " " and cur != "" and cur[cur.length() - 1] != " " {
-                words.append([cur, kind])
+                words.append([cur, kind, pi])
                 cur = ""
             }
             cur = cur + c
         }
-        if cur != "" { words.append([cur, kind]) }
+        if cur != "" { words.append([cur, kind, pi]) }
     }
     out := []
     row := CardRow("text", style.text_h())
@@ -327,42 +376,58 @@ define _wrap_pieces(style: CardStyle, pieces: List, width: Int) -> List {
         word: List = w
         text := String(word[0])
         kind := String(word[1])
+        pi: Int = word[2]
         weight := kind == "bold" ? "bold" : ""
-        ink := kind == "code" ? style.ink("string") : (kind == "link" ? t.accent : t.text)
-        ww := style.piece_w(text, weight, false)
+        code := kind == "code"                    // (in the code font, on a box: as VS Code's)
+        ink := code ? style.ink("code") : (kind == "link" ? t.accent : t.text)
+        // (a code piece's words share one box on a row: its room is kept once)
+        ww := style.piece_w(text, weight, code, code and not _same_box(row, pi))
         if row.w + ww > width and row.runs.length() > 0 {
             out.append(row)
             row = CardRow("text", style.text_h())
             text = text.lstrip()
             if text == "" { continue }
-            ww = style.piece_w(text, weight, false)
+            ww = style.piece_w(text, weight, code, code)
         }
         while ww > width and text.length() > 1 {
+            box := code and not _same_box(row, pi)
             n := text.length() - 1
-            while n > 1 and style.piece_w(text.substring(0, n), weight, false) > width - row.w { n = n - 1 }
-            row.runs.append([text.substring(0, n), ink, weight, false])
-            row.w = row.w + style.piece_w(text.substring(0, n), weight, false)
+            while n > 1 and style.piece_w(text.substring(0, n), weight, code, box) > width - row.w { n = n - 1 }
+            _add_run(row, text.substring(0, n), ink, weight, code, pi)
+            row.w = row.w + style.piece_w(text.substring(0, n), weight, code, box)
             out.append(row)
             row = CardRow("text", style.text_h())
             text = text.substring(n, text.length())
-            ww = style.piece_w(text, weight, false)
+            ww = style.piece_w(text, weight, code, code)
         }
-        _add_run(row, text, ink, weight)
+        _add_run(row, text, ink, weight, code, pi)
         row.w = row.w + ww
     }
     if row.runs.length() > 0 or out.length() == 0 { out.append(row) }
     return out
 }
 
-// A piece at the end of a row: joined to the last one when it looks the same.
-define _add_run(row: CardRow, text: String, ink: Int, weight: String) -> void {
+// Whether the row ends in a code box of piece `pi` (more of it goes in that box).
+define _same_box(row: CardRow, pi: Int) -> Bool {
+    if row.runs.length() == 0 { return false }
+    last: List = row.runs[row.runs.length() - 1]
+    if last.length() < 6 or last[4] != true { return false }
+    last_pi: Int = last[5]
+    return last_pi == pi
+}
+
+// A piece at the end of a row: joined to the last one when it looks the same
+// (code only to its own piece's box).
+define _add_run(row: CardRow, text: String, ink: Int, weight: String, code: Bool = false, pi: Int = -1) -> void {
     if row.runs.length() > 0 {
         last: List = row.runs[row.runs.length() - 1]
         last_ink: Int = last[1]
-        if last_ink == ink and String(last[2]) == weight {
+        last_code: Bool = last[3]
+        joins := code ? _same_box(row, pi) : not last_code
+        if last_ink == ink and String(last[2]) == weight and joins {
             last[0] = String(last[0]) + text
             return
         }
     }
-    row.runs.append([text, ink, weight, false])
+    row.runs.append([text, ink, weight, code, code, pi])
 }

@@ -686,7 +686,9 @@ define test_hover() -> void {
     doc: editor.CardRow = rows[2]
     n_run: List = doc.runs[1]
     test.assert_eq(String(n_run[0]), "n")
-    test.assert_eq(n_run[1], ed._color("string"))                  // (inline code)
+    test.assert_eq(n_run[1], app.theme.text)                         // (inline code: in the code font, on a box)
+    test.assert_eq(n_run[3], true)
+    test.assert_eq(n_run[4], true)
     // Below the line (no room above the first one), over the text.
     box := ed._card_box
     test.assert_true(Int(box[1]) > ed.y + ed._line_h())
@@ -750,6 +752,9 @@ define test_hover_scrolls() -> void {
 
 // Markdown: code blocks, rules, inline code / bold / links, escapes.
 define test_hover_markdown() -> void {
+    // A docstring's lines run on in the card; list items, examples and hard breaks stay.
+    test.assert_eq(editor.reflow(["One line", "goes on", "- item", "  carries on", "Then:", "    f(x)", "end  ", "next", "1. first"]),
+                   ["One line goes on", "- item carries on", "Then:", "    f(x)", "end  ", "next", "1. first"])
     blocks := editor.markdown_blocks("```python\ndef f(x)\n```\n---\nOne `x`\nTwo\n\nThree")
     test.assert_eq(blocks, [["code", "python", ["def f(x)"]], ["rule", "", []], ["text", "", ["One `x`", "Two"]], ["text", "", ["Three"]]])
     test.assert_eq(editor.inline_pieces("Use `f(x)` **now**, see [docs](http://x) with\\_care"),

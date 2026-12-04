@@ -23,7 +23,7 @@ use regex
 from typing.primitives.string use { String }
 from typing.collections.list use { List }
 from typing.collections.map use { Map }
-from .hover use { CardRow, CardStyle, card_rows, markdown_blocks, inline_pieces }
+from .hover use { CardRow, CardStyle, CHIP_PAD, card_rows, markdown_blocks, inline_pieces }
 from .complete use { CompletionItem, match_score, filter_items, kind_icon }
 
 // ===== positions =====
@@ -3150,11 +3150,11 @@ struct CodeEditor : ui.Widget {
     define _draw_card(self, win: window.Window, t: ui.Theme) -> void {
         self._card_box = []
         if not self.hover_shown() { return }
-        pad := 8
+        pad := 10
         bar := 6
         cw := self._char_w()
         lh := self._line_h()
-        max_w := _min(self.width - 16, _max(280, 80 * cw))
+        max_w := _min(self.width - 16, _max(280, 72 * cw))          // (a measure that reads well)
         inner := max_w - 2 * pad - bar
         if inner < 80 { return }
         m := self._hover_mark
@@ -3202,7 +3202,7 @@ struct CodeEditor : ui.Widget {
             if ry + row.h >= y and ry < y + h {
                 rx := x + pad
                 if row.kind == "rule" {
-                    win.rect(x + 1, ry + row.h / 2, w - 2, 1, t.border)
+                    win.rect(x + 1, ry + row.h / 2, w - 2, 1, ui.mix(t.surface, t.text, 22))
                 } else {
                     if row.icon >= 0 {
                         win.rect(rx, ry + (row.h - 8) / 2, 8, 8, row.icon)
@@ -3214,11 +3214,17 @@ struct CodeEditor : ui.Widget {
                         ink: Int = run[1]
                         weight := String(run[2])
                         mono: Bool = run[3]
+                        chip := run.length() > 4 and run[4] == true
+                        if chip {
+                            // (inline code: on a box of its own, room around it kept by the layout)
+                            win.round_rect(rx + 1, ry + 1, text.length() * cw + 2 * CHIP_PAD - 2, row.h - 3, 3, ui.mix(t.surface, t.text, 13))
+                            rx = rx + CHIP_PAD
+                        }
                         if mono {
-                            self._text(win, text, rx, ry + 1, ink)
-                            rx = rx + text.length() * cw
+                            self._text(win, text, rx, ry + (row.h - lh) / 2, ink)
+                            rx = rx + text.length() * cw + (chip ? CHIP_PAD : 0)
                         } else {
-                            t.draw_text(win, text, rx, ry + 1, ink, weight=weight)
+                            t.draw_text(win, text, rx, ry + (row.kind == "text" ? (row.h - t.line()) / 2 : 1), ink, weight=weight)
                             rx = rx + t.text_w(text, weight)
                         }
                     }
