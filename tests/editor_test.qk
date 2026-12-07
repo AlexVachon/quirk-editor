@@ -1969,3 +1969,66 @@ define test_line_actions() -> void {
     test.assert_eq(ed._action_boxes.length(), 0)
     app.close()
 }
+
+// The minimap: off by default; on, it takes its width from the text's (not
+// in a narrow editor); its runs are the text's; a click beside the view's
+// box moves the view there, the box dragged scrolls; edits redo the runs.
+define test_minimap() -> void {
+    if not window.available() { return }
+    lines := []
+    for i: Int in 0..600 { lines.append(i % 10 == 0 ? "define f" + String(i) + "() -> void {" : "    x := " + String(i)) }
+    ed := editor.CodeEditor("\n".join(lines), syntax.quirk())
+    app := new_app(ed)
+    test.assert_eq(ed._mm_w(), 0)
+    cols := ed._wrap_cols()
+    ed.minimap = true
+    test.assert_true(ed._mm_w() > 0)
+    test.assert_true(ed._wrap_cols() < cols)                          // (the text's room is less)
+    ed.draw(app.win, app.theme)
+    runs := ed._mm_line(1)
+    test.assert_eq(String(runs), String([[4, 5, "plain"], [6, 8, "operator"], [9, 10, "number"]]))
+    // A click low on it: the view there (that line in its middle).
+    box := ed._mm_box()
+    test.assert_eq(ed.pointer_at(Int(box[0]) + 5, Int(box[1]) + 5), "arrow")
+    d := window.Event("mouse_down")
+    d.x = Int(box[0]) + 10
+    d.y = Int(box[1]) + Int(box[3]) - 10
+    d.button = 1
+    d.clicks = 1
+    app.dispatch(d)
+    u := window.Event("mouse_up")
+    u.x = d.x
+    u.y = d.y
+    u.button = 1
+    app.dispatch(u)
+    test.assert_true(ed.top > 150 and ed.top < 200)                    // (it shows ~200 of the 600 lines: the one clicked, ~195, centred)
+    test.assert_eq(ed.cursor.line, 0)                                 // (the cursor stays: only the view moves)
+    // The view's box dragged up to the top: back to the start.
+    fr := ed._mm_frame()
+    sy := Int(box[1]) + (Int(fr[1]) - Int(fr[0])) * 2 + 2
+    d2 := window.Event("mouse_down")
+    d2.x = Int(box[0]) + 10
+    d2.y = sy
+    d2.button = 1
+    d2.clicks = 1
+    app.dispatch(d2)
+    m := window.Event("mouse_move")
+    m.x = d2.x
+    m.y = Int(box[1]) - 50
+    app.dispatch(m)
+    test.assert_eq(ed.top, 0)
+    u2 := window.Event("mouse_up")
+    u2.x = m.x
+    u2.y = m.y
+    u2.button = 1
+    app.dispatch(u2)
+    // Edited: the line's runs again.
+    ed.move_to(P(1, 0))
+    typed(app, "yy ")
+    ed.draw(app.win, app.theme)
+    test.assert_eq(String((ed._mm_line(1)[0] as List)), String([0, 2, "plain"]))
+    // Narrow: none.
+    ed.width = 300
+    test.assert_eq(ed._mm_w(), 0)
+    app.close()
+}
