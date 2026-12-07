@@ -101,6 +101,8 @@ struct TextBuffer {
     _batch: Bool         // begin_batch .. end_batch: every edit in one group
     _batch_group: List
     _log: List           // (non-null) every edit made is appended here too
+    _edits: Int          // the edits since take_edit()
+    _edit: List          // the first of them: [line, col, inserted, removed] (null: across lines)
     read_only: Bool      // edits (typing, paste, undo...) do nothing; set_text still replaces it
 
     define __init(self, text: String = "") -> void {
@@ -111,6 +113,8 @@ struct TextBuffer {
         self._batch = false
         self._batch_group = null
         self._log = null
+        self._edits = 0
+        self._edit = null
         self.set_text(text)
     }
 
@@ -122,6 +126,8 @@ struct TextBuffer {
         self._redo = []
         self._open = false
         self.dirty_from = 0
+        self._edits = 2                                   // (all of it new: not one edit)
+        self._edit = null
         self.version = 0
         self._next_version = 1
     }
@@ -317,6 +323,24 @@ struct TextBuffer {
         if self.dirty_from < 0 or line < self.dirty_from { self.dirty_from = line }
     }
 
+    ---
+    The one edit made since the last call, if it was one and within a line:
+    [line, col, inserted, removed] (one of the two ""); null if none, or
+    more than one, or one across lines. (An editor keeps what depends on
+    the lines' shapes — its blocks — when a line kept its shape.)
+    ---
+    define take_edit(self) -> List {
+        e := self._edits == 1 ? self._edit : null
+        self._edits = 0
+        self._edit = null
+        return e
+    }
+
+    define _note(self, e: List) -> void {
+        if self._edits == 0 { self._edit = e }
+        self._edits = self._edits + 1
+    }
+
     // Where `text` put at `at` ends.
     define _end_of(self, at: Pos, text: String) -> Pos {
         parts := text.split("\n")
@@ -331,6 +355,7 @@ struct TextBuffer {
         head := line.substring(0, at.col)
         tail := line.substring(at.col, line.length())
         parts := text.split("\n")
+        self._note(parts.length() == 1 ? [at.line, at.col, text, ""] : null)
         if parts.length() == 1 {
             self.lines[at.line] = head + text + tail
             return Pos(at.line, at.col + text.length())
@@ -351,6 +376,7 @@ struct TextBuffer {
         self._touch(s.line)
         head := self.line(s.line).substring(0, s.col)
         tail := self.line(e.line).substring(e.col, self.line(e.line).length())
+        self._note(s.line == e.line ? [s.line, s.col, "", self.line(s.line).substring(s.col, e.col)] : null)
         i := e.line
         while i > s.line {
             self.lines.remove_at(i)
@@ -563,6 +589,8 @@ struct CodeEditor : ui.Widget {
     _sticky: List            // the lines pinned now (drawn; clicked: gone to)
     _ranges: List            // fold_ranges() cached for _ranges_key
     _ranges_key: Int
+    _ranges_tab: Int         // the tab_size they were worked out with
+    _blocks_gen: Int         // bumped when the blocks may have changed (an edit that changed a line's shape...)
     breakpoints: List        // the lines with a breakpoint (red dots at the gutter's left; they move with edits), sorted
     stopped_line: Int        // the line a debugged program is paused at (a yellow arrow and band; -1: none)
     lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
@@ -635,6 +663,8 @@ struct CodeEditor : ui.Widget {
     define __init(self, text: String = "", language: syntax.Language = null) -> void {
         super().__init()
         self.buffer = TextBuffer(text)
+        self.buffer.take_edit()
+        self.buffer.take_dirty()                           // (a new highlighter: nothing to redo — else the first edit redid every line)
         self.language = language != null ? language : syntax.plain()
         self.highlighter = syntax.Highlighter(self.language)
         self.colors = syntax.dark()
@@ -705,6 +735,8 @@ struct CodeEditor : ui.Widget {
         self._sticky = []
         self._ranges = []
         self._ranges_key = -1
+        self._ranges_tab = -1
+        self._blocks_gen = 0
         self.breakpoints = []
         self.stopped_line = -1
         self.lightbulb_line = -1
@@ -783,6 +815,9 @@ struct CodeEditor : ui.Widget {
 
     define set_text(self, text: String) -> void {
         self.buffer.set_text(text)
+        self.buffer.take_edit()
+        self._blocks_gen = self._blocks_gen + 1
+        self.buffer.take_dirty()                           // (reset below: the first edit redoes from its line, not from the top)
         self.highlighter.reset()
         self.line_changes = []
         self.spacers = []
@@ -849,6 +884,7 @@ struct CodeEditor : ui.Widget {
     ---
     define follow(self, dirty: Int) -> void {
         if dirty >= 0 { self.highlighter.changed(dirty) } else { self.highlighter.reset() }
+        self._blocks_gen = self._blocks_gen + 1
         self._fix_folds(dirty, self.buffer.line_count() - self._line_count)
         self._rows_gen = self._rows_gen + 1
         self._shift_marks(dirty >= 0 ? dirty : 0)
@@ -870,6 +906,7 @@ struct CodeEditor : ui.Widget {
 
     define set_language(self, lang: syntax.Language) -> void {
         self.language = lang
+        self._blocks_gen = self._blocks_gen + 1           // (another comment mark)
         self.highlighter = syntax.Highlighter(lang)
     }
 
@@ -1565,6 +1602,7 @@ struct CodeEditor : ui.Widget {
     }
 
     define _changed(self) -> void {
+        if not self._kept_shape(self.buffer.take_edit()) { self._blocks_gen = self._blocks_gen + 1 }
         d := self.buffer.take_dirty()
         self.last_dirty = d
         if d >= 0 { self.highlighter.changed(d) }
@@ -1581,6 +1619,27 @@ struct CodeEditor : ui.Widget {
         self._scroll_to_cursor()
         if self.on_change != null { self.on_change(self) }
         if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // True if `e` (TextBuffer.take_edit's) left its line as it was for the
+    // blocks: as blank, as indented, a comment / --- as much.
+    define _kept_shape(self, e: List) -> Bool {
+        if e == null { return false }
+        li: Int = e[0]
+        col: Int = e[1]
+        ins: String = e[2]
+        gone: String = e[3]
+        now := self.buffer.line(li)
+        before := ins != "" ? now.substring(0, col) + now.substring(col + ins.length(), now.length()) : now.substring(0, col) + gone + now.substring(col, now.length())
+        return self._shape(before) == self._shape(now)
+    }
+
+    // What fold_ranges sees of a line.
+    define _shape(self, line: String) -> String {
+        t := line.trim()
+        if t == "" { return "" }
+        mark := self.language != null ? self.language.line_comment() : ""
+        return String(_indent_width(line, self.tab_size)) + (t == "---" ? "-" : "") + (mark != "" and t.startswith(mark) ? "#" : "")
     }
 
     // ----- multiple cursors -----
@@ -2229,9 +2288,9 @@ struct CodeEditor : ui.Widget {
 
     --- The block that folds at `line` (its first line), null if none. ---
     define fold_range_at(self, line: Int) -> List {
-        for x in self.fold_ranges() {
+        for x in self._blocks() {
             r: List = x
-            if Int(r[0]) == line { return r }
+            if Int(r[0]) == line { return [Int(r[0]), Int(r[1])] }
         }
         return null
     }
@@ -2254,7 +2313,7 @@ struct CodeEditor : ui.Widget {
         if not self._can_fold() { return false }
         at := line >= 0 ? line : self.cursor.line
         best: List = null
-        for x in self.fold_ranges() {
+        for x in self._blocks() {
             r: List = x
             if Int(r[0]) <= at and at <= Int(r[1]) and not self.folded_at(Int(r[0])) { best = r }
         }
@@ -2356,7 +2415,7 @@ struct CodeEditor : ui.Widget {
     --- Fold every block (an outer one unfolded: the ones inside it still folded). ---
     define fold_all(self) -> void {
         if not self._can_fold() { return }
-        self._set_folds([], self.fold_ranges())
+        self._set_folds([], self._blocks())
     }
 
     --- Unfold every block. ---
@@ -2367,7 +2426,7 @@ struct CodeEditor : ui.Widget {
     --- Fold the blocks `level` deep (1: the outermost; 2: the ones inside those — a struct's methods). ---
     define fold_level(self, level: Int) -> void {
         if not self._can_fold() { return }
-        ranges := self.fold_ranges()
+        ranges := self._blocks()
         picked := []
         open := []                                        // the ranges around the one looked at
         for x in ranges {
@@ -2479,7 +2538,7 @@ struct CodeEditor : ui.Widget {
             moved.append([a, b])
         }
         ranges := {}
-        for x in self.fold_ranges() {
+        for x in self._blocks() {
             r: List = x
             ranges.set(String(r[0]), r[1])
         }
@@ -3809,11 +3868,13 @@ struct CodeEditor : ui.Widget {
         }
     }
 
-    // The blocks' ranges (fold_ranges), worked out again only after an edit.
+    // The blocks' ranges (fold_ranges), worked out again only after an edit
+    // that may have changed them (not to be changed: shared).
     define _blocks(self) -> List {
-        if self._ranges_key != self._rows_gen {
+        if self._ranges_key != self._blocks_gen or self._ranges_tab != self.tab_size {
             self._ranges = self.fold_ranges()
-            self._ranges_key = self._rows_gen
+            self._ranges_key = self._blocks_gen
+            self._ranges_tab = self.tab_size
         }
         return self._ranges
     }
@@ -4555,7 +4616,7 @@ struct CodeEditor : ui.Widget {
         if self._can_fold() and (self.folds.length() > 0 or (self.hovered and self._mx < self.x + gw)) {
             fold_starts = {}
             if self.hovered and self._mx < self.x + gw {
-                for x in self.fold_ranges() {
+                for x in self._blocks() {
                     fr: List = x
                     fold_starts.set(String(fr[0]), true)
                 }

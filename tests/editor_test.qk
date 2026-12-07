@@ -1135,6 +1135,57 @@ define test_fold_ranges() -> void {
     test.assert_eq(String(ed.fold_ranges()), String([[0, 1], [2, 12], [5, 7], [10, 11], [14, 16]]))
 }
 
+// The blocks are kept between edits that leave every line's shape (blank,
+// indent, comment, ---) as it was, and worked out again after the others:
+// after each edit here, what the editor uses is what fold_ranges finds.
+define _blocks_fresh(ed: editor.CodeEditor) -> void {
+    fresh := {}
+    for x in ed.fold_ranges() {
+        r: List = x
+        fresh[String(r[0])] = r
+    }
+    for i: Int in 0..ed.buffer.line_count() {
+        got := ed.fold_range_at(i)
+        want: List = fresh.has(String(i)) ? fresh[String(i)] : null
+        test.assert_eq(String(got), String(want))
+    }
+}
+
+define test_blocks_follow_edits() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor(_FOLD_TEXT, syntax.quirk())
+    app := new_app(ed)
+    _blocks_fresh(ed)
+    ed.move_to(P(6, 16))
+    typed(app, "x")                                    // inside a line: its shape kept
+    _blocks_fresh(ed)
+    key(app, "Backspace")
+    _blocks_fresh(ed)
+    ed.move_to(P(17, 0))
+    typed(app, " ")                                    // define main indented: g's struct grows
+    _blocks_fresh(ed)
+    key(app, "Backspace")
+    _blocks_fresh(ed)
+    ed.move_to(P(3, 4))
+    typed(app, "/")
+    typed(app, "/")                                    // "a: Int" a comment now
+    _blocks_fresh(ed)
+    ed.move_to(P(4, 0))
+    typed(app, "z")                                    // a blank line not blank
+    _blocks_fresh(ed)
+    ed.move_to(P(14, 3))
+    typed(app, "-")                                    // "---" no longer a doc block's line
+    _blocks_fresh(ed)
+    key(app, "z", ctrl=true)
+    _blocks_fresh(ed)
+    ed.move_to(P(6, 16))
+    key(app, "Return")                                 // a line more
+    _blocks_fresh(ed)
+    ed.tab_size = 2
+    _blocks_fresh(ed)
+    app.close()
+}
+
 define test_fold_rows_and_cursor() -> void {
     ed := editor.CodeEditor(_FOLD_TEXT, syntax.quirk())
     n := ed.buffer.line_count()
