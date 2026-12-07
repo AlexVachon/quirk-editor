@@ -1925,3 +1925,47 @@ define test_expand_shrink_selection() -> void {
     ed.expand_selection()
     test.assert_eq(ed.selected_text(), "\"a b\"")
 }
+
+// Links after a line's text (set_line_actions): drawn there, the hand over
+// one, a click calls on_line_action with its line and label; they move
+// with the text; a click beside them is the text's.
+define test_line_actions() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\n<<<<<<< HEAD\nb\n", syntax.quirk())
+    app := new_app(ed)
+    got := []
+    ed.on_line_action = fn(x, line, label) { got.append(String(line) + ":" + String(label)) }
+    ed.set_line_actions([[1, ["One", "Two"]]])
+    ed.draw(app.win, app.theme)
+    test.assert_eq(ed._action_boxes.length(), 2)
+    two: List = ed._action_boxes[1]
+    one: List = ed._action_boxes[0]
+    test.assert_true(Int(two[0]) > Int(one[1]))                       // (side by side, after the text)
+    test.assert_true(Int(one[0]) > ed.screen_x(1, 12))
+    test.assert_eq(ed.pointer_at(Int(two[0]) + 1, Int(two[2]) + 1), "hand")
+    d := window.Event("mouse_down")
+    d.x = Int(two[0]) + 1
+    d.y = Int(two[2]) + 1
+    d.button = 1
+    d.clicks = 1
+    app.dispatch(d)
+    test.assert_eq(got, ["1:Two"])
+    ed.move_to(P(0, 0))
+    key(app, "return")                                                // a line above: they move down
+    test.assert_eq(Int((ed.line_actions[0] as List)[0]), 2)
+    ed.draw(app.win, app.theme)
+    b: List = ed._action_boxes[0]
+    test.assert_eq(Int(b[3]), 2)
+    d2 := window.Event("mouse_down")
+    d2.x = ed.screen_x(0, 0) + 1
+    d2.y = Int(b[2]) + 1
+    d2.button = 1
+    d2.clicks = 1
+    app.dispatch(d2)                                                  // (on the text: the cursor there)
+    test.assert_eq(got.length(), 1)
+    test.assert_eq(ed.cursor.line, 2)
+    ed.set_line_actions([])
+    ed.draw(app.win, app.theme)
+    test.assert_eq(ed._action_boxes.length(), 0)
+    app.close()
+}

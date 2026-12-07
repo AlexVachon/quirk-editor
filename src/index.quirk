@@ -626,6 +626,9 @@ struct CodeEditor : ui.Widget {
     _hidden: List            // the folds' hidden lines, merged: [first, last] each, by first
     line_colors: List        // [line, colour]: a line's background (a diff's added / removed lines); by line
     highlights: List         // [line, start col, end col, colour]: ranges painted behind the text (changed words)
+    line_actions: List       // [line, [labels]]: links drawn after a line's text (a merge conflict's Accept Current | ...); by line
+    on_line_action: Callable // on_line_action(editor, line, label): one clicked
+    _action_boxes: List      // [x0, x1, y, line, label] of the links as last drawn
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
     _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
     _line_count: Int         // lines before the last edit (marks below it move with it)
@@ -756,6 +759,9 @@ struct CodeEditor : ui.Widget {
         self.on_lightbulb = null
         self.on_breakpoint = null
         self.on_change_click = null
+        self.line_actions = []
+        self.on_line_action = null
+        self._action_boxes = []
         self.on_press = null
         self.peek_line = -1
         self._peek = null
@@ -832,6 +838,7 @@ struct CodeEditor : ui.Widget {
         self.highlights = []
         self._sig = null
         self.occurrences = []
+        self.line_actions = []
         self._rows_gen = self._rows_gen + 1
         self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
@@ -1969,6 +1976,18 @@ struct CodeEditor : ui.Widget {
         self._line_count = self.buffer.line_count()
         most := self.row_count() - 1
         if self.top > most { self.top = most > 0 ? most : 0 }
+    }
+
+    ---
+    Links after lines' text: `actions` [line, [labels]] lists — each label
+    drawn after the line, " | " between them, in the gutter's colour (the
+    one under the mouse in the text's, underlined); a click on one calls
+    `on_line_action(editor, line, label)`. They move with the text as it's
+    edited (the owner sets them again when it knows better).
+    ---
+    define set_line_actions(self, actions: List) -> void {
+        self.line_actions = _by_line(actions)
+        self._action_boxes = []
     }
 
     --- Lines' backgrounds: [line, colour] lists (a diff's added and removed lines). ---
@@ -3179,6 +3198,7 @@ struct CodeEditor : ui.Widget {
         if self._in_comp(px, py) { return "arrow" }
         if self._finding() and self.find_bar.contains(px, py) { return "arrow" }
         if px < self.x + self._gutter_w() or self._on_bar(px, py) { return "arrow" }
+        if self.on_line_action != null and self._action_at(px, py) != null { return "hand" }
         lw := self.link_word()
         if lw.length() > 0 {
             w := self.word_at(px, py)
@@ -3382,6 +3402,7 @@ struct CodeEditor : ui.Widget {
         self._shift_breakpoints(d, delta)
         self.line_colors = _shift_lines(self.line_colors, d, delta, false)
         self.highlights = _shift_lines(self.highlights, d, delta, false)
+        self.line_actions = _shift_lines(self.line_actions, d, delta, true)
         if self.line_changes.length() > 0 {
             moved := []
             for x in self.line_changes {
@@ -4495,6 +4516,41 @@ struct CodeEditor : ui.Widget {
         }
     }
 
+    // A line's links (line_actions) after its text (and its ⋯ if folded).
+    define _draw_line_actions(self, win: window.Window, i: Int, y: Int, lh: Int, labels: List) -> void {
+        cw := self._char_w()
+        x := self.screen_x(i, self.buffer.line(i).length()) + 3 * cw
+        if self.folded_at(i) { x = x + 3 * cw }
+        muted := ui.mix(self._color("gutter_text"), self._color("text"), 55)     // (readable on a coloured line too)
+        k := 0
+        for l in labels {
+            label := String(l)
+            if k > 0 {
+                self._text(win, "|", x, y, self._color("gutter_text"))
+                x = x + 2 * cw
+            }
+            w := self._col_x(label.length())
+            over := self._my >= y and self._my < y + lh and self._mx >= x and self._mx < x + w
+            ink := over ? self._color("text") : muted
+            self._text(win, label, x, y, ink)
+            if over { win.rect(x, y + lh - 2, w, 1, ink) }
+            self._action_boxes.append([x, x + w, y, i, label])
+            x = x + w + cw
+            k = k + 1
+        }
+    }
+
+    // The link (line_actions) at (px, py): [x0, x1, y, line, label], or null.
+    define _action_at(self, px: Int, py: Int) -> List {
+        lh := self._line_h()
+        for b0 in self._action_boxes {
+            b: List = b0
+            by: Int = b[2]
+            if px >= Int(b[0]) and px < Int(b[1]) and py >= by and py < by + lh { return b }
+        }
+        return null
+    }
+
     // A folded line's "⋯" after its text (a click there unfolds): [x, w].
     define _fold_dots(self, i: Int) -> List {
         cw := self._char_w()
@@ -4629,6 +4685,8 @@ struct CodeEditor : ui.Widget {
         while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) < first { bi = bi + 1 }
         hi := 0
         while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) < first { hi = hi + 1 }
+        ai := 0
+        self._action_boxes = []
         // Wrapping: a row is a piece of its line — drawn as the line shifted
         // left (scroll_x: the piece's start) and clipped to the piece; the
         // line's marks, matches... again on each of its rows (their indexes kept).
@@ -4812,6 +4870,10 @@ struct CodeEditor : ui.Widget {
                 }
             }
             if self.folds.length() > 0 and last_row and self.folded_at(i) { self._draw_fold_dots(win, i, y, lh) }
+            if ai < self.line_actions.length() and last_row {
+                while ai < self.line_actions.length() and Int((self.line_actions[ai] as List)[0]) < i { ai = ai + 1 }
+                if ai < self.line_actions.length() and Int((self.line_actions[ai] as List)[0]) == i { self._draw_line_actions(win, i, y, lh, (self.line_actions[ai] as List)[1]) }
+            }
             if i == self.cursor.line and caret_on {
                 cx := text_x + self._col_x(self._vcol(i, self.cursor.col)) - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
@@ -4975,6 +5037,13 @@ struct CodeEditor : ui.Widget {
             return true
         }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._fold_click(e.x, e.y) { return true }
+        if e.kind == "mouse_down" and e.button == 1 and self.on_line_action != null and self.contains(e.x, e.y) {
+            act := self._action_at(e.x, e.y)
+            if act != null {
+                self.on_line_action(self, Int(act[3]), String(act[4]))
+                return true
+            }
+        }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
             p := self.pos_at(e.x, e.y)
             if e.alt and e.clicks <= 1 {
