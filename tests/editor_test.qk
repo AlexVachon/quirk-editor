@@ -2032,3 +2032,43 @@ define test_minimap() -> void {
     test.assert_eq(ed._mm_w(), 0)
     app.close()
 }
+
+// Inlay hints: the text after one moved right by its label, the cursor at
+// its column before it; a click on it puts the cursor there; a line typed
+// into loses its own, the ones below move with the lines.
+define test_inlay_hints() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("total := 1\nlabel := \"x\"\nfor i in xs {\n", syntax.quirk())
+    app := new_app(ed)
+    ed.set_inlay_hints([[1, 5, ": String"], [0, 5, ": Int"]])
+    test.assert_eq(String(ed.inlay_hints), String([[0, 5, ": Int"], [1, 5, ": String"]]))
+    cw := ed._char_w()
+    plain := ed.screen_x(2, 6)                                         // (a line with none)
+    test.assert_eq(ed.screen_x(0, 6) - ed.screen_x(0, 5, end=true), 6 * cw)     // (": Int" then the space)
+    test.assert_eq(ed.screen_x(0, 4), ed.screen_x(2, 4))              // (before it: where it would be)
+    test.assert_eq(ed.screen_x(0, 6), plain + 5 * cw)
+    ed.move_to(P(0, 5))
+    ed.draw(app.win, app.theme)
+    // A click on the hint: the cursor at its column; one after it: the text's column.
+    d := window.Event("mouse_down")
+    d.x = ed.screen_x(0, 5, end=true) + 2 * cw
+    d.y = ed.screen_y(P(0, 0)) + 3
+    d.button = 1
+    d.clicks = 1
+    app.dispatch(d)
+    test.assert_eq(String(ed.cursor), "1:6")                            // (Pos prints 1-based: line 0, col 5)
+    d.x = ed.screen_x(0, 7) + 2
+    app.dispatch(d)
+    test.assert_eq(String(ed.cursor), "1:8")
+    // Typed into line 0: its hint gone (line 1's kept); a line above line 1: it moves down.
+    typed(app, "z")
+    test.assert_eq(String(ed.inlay_hints), String([[1, 5, ": String"]]))
+    ed.move_to(P(0, ed.buffer.line(0).length()))
+    key(app, "return")                                                 // (a line after line 0: line 1's moves down)
+    test.assert_eq(String(ed.inlay_hints), String([[2, 5, ": String"]]))
+    // A hint inside a token: the token drawn in two, around it.
+    ed.set_inlay_hints([[3, 2, "<h>"]])
+    ed.draw(app.win, app.theme)
+    test.assert_eq(ed.screen_x(3, 3) - ed.screen_x(3, 2, end=true), 4 * cw)
+    app.close()
+}

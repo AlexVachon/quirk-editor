@@ -632,6 +632,8 @@ struct CodeEditor : ui.Widget {
     line_colors: List        // [line, colour]: a line's background (a diff's added / removed lines); by line
     highlights: List         // [line, start col, end col, colour]: ranges painted behind the text (changed words)
     line_actions: List       // [line, [labels]]: links drawn after a line's text (a merge conflict's Accept Current | ...); by line
+    inlay_hints: List        // [line, col, label]: text shown in the line that isn't the file's (an inferred type: ": Int"); by line, col
+    _hints_at: Map           // String(line) -> its hints ([col, label], by col)
     on_line_action: Callable // on_line_action(editor, line, label): one clicked
     _action_boxes: List      // [x0, x1, y, line, label] of the links as last drawn
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
@@ -768,6 +770,8 @@ struct CodeEditor : ui.Widget {
         self.on_change_click = null
         self.line_actions = []
         self.on_line_action = null
+        self.inlay_hints = []
+        self._hints_at = {}
         self._action_boxes = []
         self.on_press = null
         self.peek_line = -1
@@ -847,6 +851,8 @@ struct CodeEditor : ui.Widget {
         self._sig = null
         self.occurrences = []
         self.line_actions = []
+        self.inlay_hints = []
+        self._hints_at = {}
         self._rows_gen = self._rows_gen + 1
         self._line_count = self.buffer.line_count()
         self.cursor = Pos(0, 0)
@@ -1809,7 +1815,7 @@ struct CodeEditor : ui.Widget {
         edge: Sel = by < 0 ? sels[0] : sels[sels.length() - 1]
         line := edge.cursor.line + by
         if line < 0 or line >= self.buffer.line_count() { return false }
-        goal := self._vcol(self.cursor.line, self.cursor.col)
+        goal := self._vcol(self.cursor.line, self.cursor.col, end=true)
         p := Pos(line, self._col_at_vcol(line, goal))
         self.extra.append(Sel(self.anchor.copy(), self.cursor.copy()))
         self.anchor = p
@@ -1996,6 +2002,31 @@ struct CodeEditor : ui.Widget {
     `on_line_action(editor, line, label)`. They move with the text as it's
     edited (the owner sets them again when it knows better).
     ---
+    ---
+    Inlay hints: `hints` [line, col, label] lists — `label` shown at (line,
+    col) in the gutter's colour on a faint box, the text after it moved
+    right (a type the compiler inferred: `total: Int := ...`). The cursor
+    at `col` stands before it; a click on it puts the cursor there. They
+    move with the text as it's edited; a line typed into loses its own
+    (the owner sets them again once it knows).
+    ---
+    define set_inlay_hints(self, hints: List) -> void {
+        self.inlay_hints = _by_line(hints)
+        self._index_hints()
+    }
+
+    define _index_hints(self) -> void {
+        at := {}
+        for x in self.inlay_hints {
+            h: List = x
+            k := String(h[0])
+            if not at.has(k) { at[k] = [] }
+            list: List = at[k]
+            list.append([Int(h[1]), String(h[2])])
+        }
+        self._hints_at = at
+    }
+
     define set_line_actions(self, actions: List) -> void {
         self.line_actions = _by_line(actions)
         self._action_boxes = []
@@ -2164,13 +2195,13 @@ struct CodeEditor : ui.Widget {
     }
 
     --- The x on screen of (line, col) (scrolled; wrapping: from its piece's start). ---
-    define screen_x(self, line: Int, col: Int) -> Int {
+    define screen_x(self, line: Int, col: Int, end: Bool = false) -> Int {
         text_x := self.x + self._gutter_w() + 4
-        if not self._wrapping() or line >= self.buffer.line_count() { return text_x + self._col_x(self._vcol(line, col)) - self.scroll_x }
+        if not self._wrapping() or line >= self.buffer.line_count() { return text_x + self._col_x(self._vcol(line, col, end=end)) - self.scroll_x }
         e := self._row_piece(self.row_of_pos(Pos(line, col)))
         a := e != null ? Int(e[1]) : 0
         first := e == null or Bool(e[3])
-        return text_x + self._piece_indent(line, first) + self._col_x(self._vcol(line, col)) - self._col_x(self._vcol(line, a))
+        return text_x + self._piece_indent(line, first) + self._col_x(self._vcol(line, col, end=end)) - self._col_x(self._vcol(line, a))
     }
 
     --- The y on screen of the top of position `p`'s row. ---
@@ -3230,7 +3261,7 @@ struct CodeEditor : ui.Widget {
         lh := self._line_h()
         y := self.y + (row - self.top) * lh
         xa := self.screen_x(line, a)
-        xb := xa + self._col_x(self._vcol(line, b)) - self._col_x(self._vcol(line, a))
+        xb := xa + self._col_x(self._vcol(line, b, end=true)) - self._col_x(self._vcol(line, a))
         win.clip(self.x + self._gutter_w(), self.y, self.width - self._gutter_w(), self.height)
         win.rect(xa, y + lh - 2, xb - xa, 1, t.accent)
         win.unclip()
@@ -3407,6 +3438,10 @@ struct CodeEditor : ui.Widget {
     define _shift_marks(self, d: Int) -> void {
         n := self.buffer.line_count()
         delta := n - self._line_count
+        if self.inlay_hints.length() > 0 and d >= 0 {
+            self.inlay_hints = _shift_lines(self.inlay_hints, d, delta, false)     // (the line typed into: its own gone)
+            self._index_hints()
+        }
         self._line_count = n
         if delta == 0 or d < 0 { return }
         self.spacers = _shift_lines(self.spacers, d, delta, true)
@@ -3724,7 +3759,7 @@ struct CodeEditor : ui.Widget {
             here := self._row_piece(self.row_of_pos(self.cursor))
             start := here != null ? self._vcol(self.cursor.line, Int(here[1])) : 0
             lead := here != null and not Bool(here[3]) ? _wrap_indent(self.buffer.line(self.cursor.line), self._wrap_cols(), self.tab_size) : 0
-            want := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col) - start + lead
+            want := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col, end=true) - start + lead
             row := self.row_of_pos(self.cursor) + lines
             if row < 0 {
                 self.move_to(Pos(0, 0), keep)
@@ -3745,7 +3780,7 @@ struct CodeEditor : ui.Widget {
             self._goal_col = want
             return
         }
-        goal := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col)
+        goal := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col, end=true)
         target := self.cursor.line + lines
         if self.folds.length() > 0 {
             // (by the rows shown: a folded block is one)
@@ -3974,7 +4009,7 @@ struct CodeEditor : ui.Widget {
                 tok: syntax.Token = tk
                 piece := line.substring(tok.start, tok.end)
                 if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
-                px := text_x + self._col_x(self._vcol(i, tok.start)) - sx
+                px := text_x + self._col_x(self._tab_vcol(i, tok.start)) - sx
                 if px > self.x + self.width { break }
                 self._text(win, piece, px, y + 1, self._color(tok.kind))
             }
@@ -4417,7 +4452,7 @@ struct CodeEditor : ui.Widget {
             for p in line.substring(tk.start, tk.end).split(" ") {
                 piece: String = p
                 if piece != "" and piece != "\t" {
-                    a := self._vcol(i, col)
+                    a := self._tab_vcol(i, col)
                     out.append([a, a + piece.length(), tk.kind])
                 }
                 col = col + piece.length() + 1
@@ -4471,15 +4506,15 @@ struct CodeEditor : ui.Widget {
             f: Found = x
             ln := f.start.line
             if ln < first or ln >= last { continue }
-            a := self._vcol(ln, f.start.col)
-            e := f.end.line == ln ? self._vcol(ln, f.end.col) : a + 2
+            a := self._tab_vcol(ln, f.start.col)
+            e := f.end.line == ln ? self._tab_vcol(ln, f.end.col) : a + 2
             win.rect(x0 + a, by + (ln - first) * lh, _max(2, e - a), lh, self._find_color("find_current", "#9e6a03"))
         }
         for x in self.marks {
             m: Mark = x
             if m.line < first or m.line >= last { continue }
-            a := self._vcol(m.line, m.col)
-            e := m.end_col > m.col ? self._vcol(m.line, m.end_col) : a + 3
+            a := self._tab_vcol(m.line, m.col)
+            e := m.end_col > m.col ? self._tab_vcol(m.line, m.end_col) : a + 3
             win.rect(x0 + a, by + (m.line - first) * lh, _max(3, e - a), lh, self._mark_color(m.level))
         }
         for x in self.line_changes {
@@ -4712,6 +4747,21 @@ struct CodeEditor : ui.Widget {
         }
     }
 
+    // Line `i`'s inlay hints: each label where its column is, before the text it moved.
+    define _draw_hints(self, win: window.Window, i: Int, hints: List, text_x: Int, y: Int, lh: Int) -> void {
+        bg := ui.mix(self._color("background"), self._color("text"), 9)
+        ink := self._color("gutter_text")
+        for x in hints {
+            h: List = x
+            hc: Int = h[0]
+            label := String(h[1])
+            hx := text_x + self._col_x(self._vcol(i, hc, end=true)) - self.scroll_x
+            w := self._col_x(label.length())
+            win.round_rect(Double(hx), Double(y + 2), Double(w), Double(lh - 4), 3.0, bg)
+            self._text(win, label, hx, y + 1, ink)
+        }
+    }
+
     // A line's links (line_actions) after its text (and its ⋯ if folded).
     define _draw_line_actions(self, win: window.Window, i: Int, y: Int, lh: Int, labels: List) -> void {
         cw := self._char_w()
@@ -4766,7 +4816,26 @@ struct CodeEditor : ui.Widget {
     }
 
     // The column on screen of character `col` of line `line` (tabs: to the next stop).
-    define _vcol(self, line: Int, col: Int) -> Int {
+    ---
+    The column on screen of character `col` of line `line`: tabs to the
+    next stop, an inlay hint's width added for each hint before it — one
+    at `col` too (the character there drawn after it), unless `end` (where
+    a range ends, the cursor: before it).
+    ---
+    define _vcol(self, line: Int, col: Int, end: Bool = false) -> Int {
+        v := self._tab_vcol(line, col)
+        if self.inlay_hints.length() == 0 { return v }
+        k := String(line)
+        if not self._hints_at.has(k) { return v }
+        for x in self._hints_at[k] as List {
+            h: List = x
+            hc: Int = h[0]
+            if hc < col or (hc == col and not end) { v = v + String(h[1]).length() }
+        }
+        return v
+    }
+
+    define _tab_vcol(self, line: Int, col: Int) -> Int {
         s := self.buffer.line(line)
         if not s.contains("\t") { return col }
         v := 0
@@ -4778,7 +4847,24 @@ struct CodeEditor : ui.Widget {
         return v
     }
 
+    // The character at screen column `vcol` (on a hint: the hint's column).
     define _col_at_vcol(self, line: Int, vcol: Int) -> Int {
+        k := String(line)
+        if self.inlay_hints.length() == 0 or not self._hints_at.has(k) { return self._col_at_tab_vcol(line, vcol) }
+        moved := 0
+        for x in self._hints_at[k] as List {
+            h: List = x
+            hc: Int = h[0]
+            w := String(h[1]).length()
+            at := self._tab_vcol(line, hc) + moved
+            if vcol < at { break }
+            if vcol < at + w { return hc }
+            moved = moved + w
+        }
+        return self._col_at_tab_vcol(line, vcol - moved)
+    }
+
+    define _col_at_tab_vcol(self, line: Int, vcol: Int) -> Int {
         s := self.buffer.line(line)
         if not s.contains("\t") { return vcol > s.length() ? s.length() : vcol }
         v := 0
@@ -4819,7 +4905,7 @@ struct CodeEditor : ui.Widget {
             return
         }
         text_w := self.width - self._gutter_w() - 8 - self._right_w()
-        x := self._col_x(self._vcol(self.cursor.line, self.cursor.col))
+        x := self._col_x(self._vcol(self.cursor.line, self.cursor.col, end=true))
         if x < self.scroll_x { self.scroll_x = x }
         if text_w > 0 and x > self.scroll_x + text_w - self._char_w() { self.scroll_x = x - text_w + self._char_w() * 4 }
         if self.scroll_x < 0 { self.scroll_x = 0 }
@@ -4974,7 +5060,7 @@ struct CodeEditor : ui.Widget {
                 hl: List = self.highlights[hi]
                 if Int(hl[0]) == i {
                     a := self._vcol(i, Int(hl[1]))
-                    b := self._vcol(i, Int(hl[2]))
+                    b := self._vcol(i, Int(hl[2]), end=true)
                     if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, Int(hl[3])) }
                 }
                 hi = hi + 1
@@ -4988,7 +5074,7 @@ struct CodeEditor : ui.Widget {
                     }
                     if f.start.line > i { break }
                     a := self._vcol(i, f.start.col)
-                    b := self._vcol(i, f.end.col)
+                    b := self._vcol(i, f.end.col, end=true)
                     is_cur := has_sel and f.start.same(sel_s) and f.end.same(sel_e)
                     win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, is_cur ? find_cur : find_bg)
                     mi = mi + 1
@@ -4999,7 +5085,7 @@ struct CodeEditor : ui.Widget {
             while ok < occ.length() and Int((occ[ok] as List)[0]) == i {
                 o: List = occ[ok]
                 a := self._vcol(i, Int(o[1]))
-                b := self._vcol(i, Int(o[2]))
+                b := self._vcol(i, Int(o[2]), end=true)
                 win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, occ_bg)
                 ok = ok + 1
             }
@@ -5018,24 +5104,42 @@ struct CodeEditor : ui.Widget {
                 ep: Pos = st[2]
                 if sp.line == i and Int(st[0]) != 0 {
                     a := self._vcol(i, sp.col)
-                    b := ep.line == i ? self._vcol(i, ep.col) : self._vcol(i, line.length())
+                    b := ep.line == i ? self._vcol(i, ep.col, end=true) : self._vcol(i, line.length())
                     win.rect(text_x + self._col_x(a) - self.scroll_x, y, _max(self._col_x(b) - self._col_x(a), 2), lh, bm_ink, fill=false)
                 }
             }
             if has_sel and i >= sel_s.line and i <= sel_e.line and self.match_index() < 0 {
                 a := i == sel_s.line ? self._vcol(i, sel_s.col) : 0
-                b := i == sel_e.line ? self._vcol(i, sel_e.col) : self._vcol(i, line.length()) + 1
+                b := i == sel_e.line ? self._vcol(i, sel_e.col, end=true) : self._vcol(i, line.length()) + 1
                 if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
             }
             self._draw_whitespace(win, i, line, y, lh, text_x, sel_s, sel_e, has_sel)
+            hints: List = self.inlay_hints.length() > 0 and self._hints_at.has(String(i)) ? self._hints_at[String(i)] : null
             for tk in self.highlighter.tokens(self.buffer.lines, i) {
                 tok: syntax.Token = tk
-                piece := line.substring(tok.start, tok.end)
-                if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
-                px := text_x + self._col_x(self._vcol(i, tok.start)) - self.scroll_x
-                if px > self.x + self.width { break }
-                self._text(win, piece, px, y + 1, self._color(tok.kind))
+                cuts := [tok.start]                                  // (a hint inside the token: drawn in two)
+                if hints != null {
+                    for hx in hints {
+                        hc: Int = (hx as List)[0]
+                        if hc > tok.start and hc < tok.end { cuts.append(hc) }
+                    }
+                }
+                cuts.append(tok.end)
+                far := false
+                for ci: Int in 0..(cuts.length() - 1) {
+                    a: Int = cuts[ci]
+                    piece := line.substring(a, Int(cuts[ci + 1]))
+                    if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
+                    px := text_x + self._col_x(self._vcol(i, a)) - self.scroll_x
+                    if px > self.x + self.width {
+                        far = true
+                        break
+                    }
+                    self._text(win, piece, px, y + 1, self._color(tok.kind))
+                }
+                if far { break }
             }
+            if hints != null { self._draw_hints(win, i, hints, text_x, y, lh) }
             while ki < self.marks.length() {
                 mk: Mark = self.marks[ki]
                 if mk.line < i {
@@ -5045,7 +5149,7 @@ struct CodeEditor : ui.Widget {
                 if mk.line > i { break }
                 span := self._mark_span(mk)
                 a := self._vcol(i, Int(span[0]))
-                b := self._vcol(i, Int(span[1]))
+                b := self._vcol(i, Int(span[1]), end=true)
                 self._squiggle(win, text_x + self._col_x(a) - self.scroll_x, y + lh - 2, _max(cw, self._col_x(b) - self._col_x(a)), self._mark_color(mk.level))
                 ki = ki + 1
             }
@@ -5057,12 +5161,12 @@ struct CodeEditor : ui.Widget {
                     s1 := sl.end()
                     if i >= s0.line and i <= s1.line {
                         a := i == s0.line ? self._vcol(i, s0.col) : 0
-                        b := i == s1.line ? self._vcol(i, s1.col) : self._vcol(i, line.length()) + 1
+                        b := i == s1.line ? self._vcol(i, s1.col, end=true) : self._vcol(i, line.length()) + 1
                         if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
                     }
                 }
                 if caret_on and sl.cursor.line == i {
-                    win.rect(text_x + self._col_x(self._vcol(i, sl.cursor.col)) - self.scroll_x, y, 2, lh, self._color("cursor"))
+                    win.rect(text_x + self._col_x(self._vcol(i, sl.cursor.col, end=true)) - self.scroll_x, y, 2, lh, self._color("cursor"))
                 }
             }
             if self.folds.length() > 0 and last_row and self.folded_at(i) { self._draw_fold_dots(win, i, y, lh) }
@@ -5071,7 +5175,7 @@ struct CodeEditor : ui.Widget {
                 if ai < self.line_actions.length() and Int((self.line_actions[ai] as List)[0]) == i { self._draw_line_actions(win, i, y, lh, (self.line_actions[ai] as List)[1]) }
             }
             if i == self.cursor.line and caret_on {
-                cx := text_x + self._col_x(self._vcol(i, self.cursor.col)) - self.scroll_x
+                cx := text_x + self._col_x(self._vcol(i, self.cursor.col, end=true)) - self.scroll_x
                 win.rect(cx, y, 2, lh, self._color("cursor"))
             }
             win.clip(self.x, self.y, self.width, self.height)
