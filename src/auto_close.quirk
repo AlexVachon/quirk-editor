@@ -1,0 +1,156 @@
+---
+Brackets and quotes closed as they're typed (VS Code's
+editor.autoClosingBrackets / autoClosingQuotes / autoSurround):
+
+- `(`, `[`, `{` typed: its closer put after the cursor, when what follows
+  is the end of the line, a space or a closer (`foo|` stays `foo(|`...
+  only before nothing that would be swallowed: `(|bar` isn't `()bar`);
+  quotes (`"`, `'`, `` ` ``) too, unless a letter or a digit is just
+  before (`don't`) — none of it inside a string or a comment;
+- an opener typed over a selection: the selection put inside the pair;
+- the closer typed just before one it put there: stepped over;
+- Backspace between a pair it put there, empty: both go.
+
+Each part is off until asked: `ed.auto_close_brackets`,
+`ed.auto_close_quotes`, `ed.auto_surround`.
+
+A closer it put is remembered by its line and its distance from the
+line's end (typing before it doesn't move that); leaving the line forgets
+it.
+---
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+use syntax
+from .index use { CodeEditor, Pos }
+
+_OPENERS := "([{\"'`"
+_CLOSERS := ")]}\"'`"
+_QUOTES := "\"'`"
+_BEFORE := ";:.,=}])> \t"                 // (what may follow the cursor for a pair: VS Code's autoCloseBefore)
+
+---
+`s` typed into `ed`: true if auto-closing did the typing (a pair put in,
+a selection surrounded, a closer stepped over); false: type it as usual.
+---
+define _auto_close_typed(ed: CodeEditor, s: String) -> Bool {
+    if s.length() != 1 or ed.extra.length() > 0 { return false }
+    _forget_others(ed)
+    kind := _OPENERS.find(s, 0)
+    quote := _QUOTES.find(s, 0) >= 0
+    if quote and not ed.auto_close_quotes { kind = -1 }
+    if not quote and not ed.auto_close_brackets { kind = -1 }
+    if ed.has_selection() {
+        if kind < 0 or not ed.auto_surround { return false }
+        _surround(ed, s, _CLOSERS.substring(kind, kind + 1))
+        return true
+    }
+    c := ed.cursor
+    line := ed.buffer.line(c.line)
+    // The closer it put, typed again: over it.
+    if _CLOSERS.find(s, 0) >= 0 and c.col < line.length() and line.substring(c.col, c.col + 1) == s and _put_here(ed, c, s) {
+        ed._auto_closed.pop()
+        ed.move_to(Pos(c.line, c.col + 1))
+        return true
+    }
+    if kind < 0 { return false }
+    nxt := c.col < line.length() ? line.substring(c.col, c.col + 1) : ""
+    if nxt != "" and _BEFORE.find(nxt, 0) < 0 and _CLOSERS.find(nxt, 0) < 0 { return false }
+    if quote {
+        prev := c.col > 0 ? line.substring(c.col - 1, c.col) : ""
+        if prev != "" and (_word_char(prev) or prev == s) { return false }
+    }
+    if _in_text(ed, c.line, c.col) { return false }
+    closer := _CLOSERS.substring(kind, kind + 1)
+    before := c.copy()
+    ed.buffer.insert(c, s + closer, cursor=before, group=true)
+    at := Pos(c.line, c.col + 1)
+    ed.cursor = at
+    ed.anchor = at.copy()
+    ed._changed()
+    ed._auto_closed.append([at.line, ed.buffer.line(at.line).length() - at.col, closer])
+    return true
+}
+
+---
+Backspace in `ed`: true if it took an empty pair it had put in (both
+characters gone); false: delete as usual.
+---
+define _auto_close_backspace(ed: CodeEditor) -> Bool {
+    if ed.has_selection() or ed.extra.length() > 0 { return false }
+    _forget_others(ed)
+    c := ed.cursor
+    line := ed.buffer.line(c.line)
+    if c.col == 0 or c.col >= line.length() { return false }
+    k := _OPENERS.find(line.substring(c.col - 1, c.col), 0)
+    if k < 0 { return false }
+    closer := _CLOSERS.substring(k, k + 1)
+    if line.substring(c.col, c.col + 1) != closer or not _put_here(ed, c, closer) { return false }
+    ed._auto_closed.pop()
+    from_pos := Pos(c.line, c.col - 1)
+    ed.buffer.delete(from_pos, Pos(c.line, c.col + 1), cursor=c.copy(), group=true)
+    ed.cursor = from_pos
+    ed.anchor = from_pos.copy()
+    ed._changed()
+    return true
+}
+
+// The selection inside `open` .. `close`, still selected (one undo step).
+define _surround(ed: CodeEditor, open: String, close: String) -> void {
+    st := ed.selection_start()
+    en := ed.selection_end()
+    forward := ed.cursor.line > ed.anchor.line or (ed.cursor.line == ed.anchor.line and ed.cursor.col >= ed.anchor.col)
+    before := ed.cursor.copy()
+    ed.buffer.seal()
+    ed.buffer.insert(en, close, cursor=before, group=true)
+    ed.buffer.insert(st, open, cursor=before, group=true)
+    ed.buffer.seal()
+    a := Pos(st.line, st.col + 1)
+    b := Pos(en.line, en.line == st.line ? en.col + 1 : en.col)
+    ed.anchor = forward ? a : b
+    ed.cursor = forward ? b : a
+    ed._changed()
+}
+
+// The last closer put in is `closer`, right at `c`.
+define _put_here(ed: CodeEditor, c: Pos, closer: String) -> Bool {
+    if ed._auto_closed.length() == 0 { return false }
+    top: List = ed._auto_closed[ed._auto_closed.length() - 1]
+    return Int(top[0]) == c.line and Int(top[1]) == ed.buffer.line(c.line).length() - c.col and String(top[2]) == closer
+}
+
+// The closers put on other lines than the cursor's: forgotten (it left them).
+define _forget_others(ed: CodeEditor) -> void {
+    kept := []
+    for x in ed._auto_closed {
+        m: List = x
+        if Int(m[0]) == ed.cursor.line { kept.append(m) }
+    }
+    ed._auto_closed = kept
+}
+
+// The cursor at (line, col) is inside a string or a comment (the colours say).
+define _in_text(ed: CodeEditor, line: Int, col: Int) -> Bool {
+    text := ed.buffer.line(line)
+    for tk in ed.highlighter.tokens(ed.buffer.lines, line) {
+        t: syntax.Token = tk
+        inside := t.kind == "string" or t.kind == "comment" or t.kind == "doc" or t.kind == "escape"
+        if not inside or t.start >= col { continue }
+        if col < t.end { return true }                     // (strictly inside it)
+        // At its end: a comment runs on; a string not closed yet does too.
+        if t.end >= text.length() and t.kind != "string" { return true }
+        if t.kind == "string" and t.end >= text.length() and not _closed_string(text.substring(t.start, t.end)) { return true }
+    }
+    return false
+}
+
+// A string token's text ends with the quote it opened with (not just that quote).
+define _closed_string(s: String) -> Bool {
+    if s.length() < 2 { return false }
+    q := s.substring(0, 1)
+    return s.substring(s.length() - 1, s.length()) == q and s.substring(s.length() - 2, s.length() - 1) != "\\"
+}
+
+define _word_char(ch: String) -> Bool {
+    code: Int = ch.codes()[0]
+    return (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 95 or code > 127
+}

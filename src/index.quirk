@@ -25,6 +25,7 @@ from typing.collections.list use { List }
 from typing.collections.map use { Map }
 from .hover use { CardRow, CardStyle, CHIP_PAD, card_rows, markdown_blocks, inline_pieces }
 from .complete use { CompletionItem, match_score, filter_items, kind_icon }
+from .auto_close use { _auto_close_typed, _auto_close_backspace }
 
 // ===== positions =====
 
@@ -601,6 +602,10 @@ struct CodeEditor : ui.Widget {
     minimap: Bool            // the file in small at the right (VS Code's): its colours, where the view is; a click / drag scrolls
     _mm_segs: List           // per line, its minimap runs ([start col, end col, kind]; null: not worked out)
     bracket_match: Bool      // the bracket at the cursor and its pair boxed
+    auto_close_brackets: Bool    // ( [ { typed: their closer put after the cursor (auto_close.quirk)
+    auto_close_quotes: Bool  // " ' ` too
+    auto_surround: Bool      // an opener or a quote typed over a selection: it goes inside the pair
+    _auto_closed: List       // the closers put in: [line, distance from the line's end, closer]
     snippet: List            // a snippet being filled in: its stops [index, start Pos, end Pos], in Tab order ($0 last); [] none
     _snip_at: Int            // the stop the cursor is in
     occurrences: List        // [line, start, end]: the uses of the name at the cursor, shaded (set_occurrences)
@@ -754,6 +759,10 @@ struct CodeEditor : ui.Widget {
         self.minimap = false
         self._mm_segs = []
         self.bracket_match = true
+        self.auto_close_brackets = false             // (off unless asked: an IDE turns them on)
+        self.auto_close_quotes = false
+        self.auto_surround = false
+        self._auto_closed = []
         self.snippet = []
         self._snip_at = -1
         self.occurrences = []
@@ -5276,7 +5285,7 @@ struct CodeEditor : ui.Widget {
                 text := e.text
                 self._each(fn(i) { self.insert(text) })
             } else {
-                self.insert(e.text)
+                if not _auto_close_typed(self, e.text) { self.insert(e.text) }
                 self._comp_typed(e.text)
             }
             return true
@@ -5545,7 +5554,10 @@ struct CodeEditor : ui.Widget {
         if k == "pagedown" or k == "page_down" { self._vertical(self._rows_visible(), ext); return true }
         if k == "home" { self._home(ext); return true }
         if k == "end" { self._end(ext); return true }
-        if k == "backspace" { self._backspace(false); return true }
+        if k == "backspace" {
+            if not _auto_close_backspace(self) { self._backspace(false) }
+            return true
+        }
         if k == "delete" { self._delete_forward(false); return true }
         if k == "return" or k == "enter" or k == "kp_enter" { self._newline(); return true }
         if k == "tab" and self.snippet.length() > 0 {

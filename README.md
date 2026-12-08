@@ -29,6 +29,12 @@ app.run()
   deletes the line; Ctrl+A / C / X / V (without a selection, Ctrl+C / X take the
   whole line, and pasting it goes above the cursor's); Ctrl+Z / Ctrl+Y /
   Ctrl+Shift+Z; Ctrl+S (`on_save`, else `save()`).
+- **Auto-closing** (off until asked, as VS Code's): `auto_close_brackets` —
+  `(` `[` `{` typed get their closer after the cursor (before a space, a
+  closer or the line's end; not in strings or comments), the closer typed
+  again steps over it, Backspace in the empty pair deletes both;
+  `auto_close_quotes` — `"` `'` `` ` `` the same (not just after a letter:
+  `don't`); `auto_surround` — one typed over a selection puts it inside the pair.
 - **Mouse:** click, Shift+click, drag, double-click a word, triple-click a line;
   the wheel scrolls (Shift: sideways).
 - **Find / replace:** Ctrl+F (the selected text is searched for), Ctrl+H with a

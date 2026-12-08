@@ -2072,3 +2072,91 @@ define test_inlay_hints() -> void {
     test.assert_eq(ed.screen_x(3, 3) - ed.screen_x(3, 2, end=true), 4 * cw)
     app.close()
 }
+
+// ───── auto-closing brackets and quotes ─────
+
+define auto_editor(text: String) -> editor.CodeEditor {
+    ed := editor.CodeEditor(text, syntax.quirk())
+    ed.auto_close_brackets = true
+    ed.auto_close_quotes = true
+    ed.auto_surround = true
+    return ed
+}
+
+define test_auto_close_pairs_and_overtype() -> void {
+    if not window.available() { return }
+    ed := auto_editor("")
+    app := new_app(ed)
+    typed(app, "f(")
+    test.assert_eq(ed.text(), "f()")
+    test.assert_eq(String(ed.cursor), "1:3")
+    typed(app, "[1, {")
+    test.assert_eq(ed.text(), "f([1, {}])")
+    typed(app, "}])")                                          // each closer it put: stepped over
+    test.assert_eq(ed.text(), "f([1, {}])")
+    test.assert_eq(String(ed.cursor), "1:11")
+    typed(app, ")")                                            // none put there: typed
+    test.assert_eq(ed.text(), "f([1, {}]))")
+    // Quotes: a pair, stepped over; not after a letter (don't).
+    ed.set_text("")
+    typed(app, "x := \"hi\" + don't")
+    test.assert_eq(ed.text(), "x := \"hi\" + don't")
+    // Not before a word: `(` in front of `bar` is just `(`.
+    ed.set_text("bar")
+    ed.move_to(P(0, 0))
+    typed(app, "(")
+    test.assert_eq(ed.text(), "(bar")
+    // Not inside a string or a comment.
+    ed.set_text("s := \"a  b\"  // c ")
+    ed.move_to(P(0, 7))
+    typed(app, "(")
+    test.assert_eq(ed.text(), "s := \"a(  b\"  // c ")
+    ed.move_to(P(0, ed.buffer.line(0).length()))
+    typed(app, "[")
+    test.assert_eq(ed.text(), "s := \"a(  b\"  // c [")
+    // Off: just the character.
+    ed.auto_close_brackets = false
+    ed.set_text("")
+    typed(app, "(")
+    test.assert_eq(ed.text(), "(")
+    app.close()
+}
+
+define test_auto_close_backspace_surround_undo() -> void {
+    if not window.available() { return }
+    ed := auto_editor("")
+    app := new_app(ed)
+    typed(app, "g(")
+    key(app, "backspace")                                       // the empty pair it put: both go
+    test.assert_eq(ed.text(), "g")
+    ed.set_text("h()")                                          // a pair typed by hand: one character
+    ed.move_to(P(0, 2))
+    key(app, "backspace")
+    test.assert_eq(ed.text(), "h)")
+    // A selection, an opener typed: inside the pair, still selected.
+    ed.set_text("a value here")
+    ed.select(P(0, 2), P(0, 7))
+    typed(app, "(")
+    test.assert_eq(ed.text(), "a (value) here")
+    test.assert_eq(ed.selected_text(), "value")
+    typed(app, "\"")
+    test.assert_eq(ed.text(), "a (\"value\") here")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "a (value) here")                 // one undo step each
+    // Enter between the pair it put: the closer on its own line.
+    ed.set_text("")
+    typed(app, "if x {")
+    key(app, "return")
+    test.assert_eq(ed.text(), "if x {\n    \n}")
+    // Leaving the line forgets its closers: no step-over there later.
+    ed.set_text("k\nnext")
+    ed.move_to(P(0, 1))
+    typed(app, "(")
+    test.assert_eq(ed.buffer.line(0), "k()")
+    ed.move_to(P(1, 4))
+    typed(app, "!")
+    ed.move_to(P(0, 2))
+    typed(app, ")")
+    test.assert_eq(ed.buffer.line(0), "k())")
+    app.close()
+}
