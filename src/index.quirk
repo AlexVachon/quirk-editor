@@ -574,6 +574,10 @@ struct CodeEditor : ui.Widget {
     _goal_col: Int
     _dragging: Bool
     _palette: Map
+    _cw_font: Int            // the font the widths below are of: its handle (-1: none, -2: not measured yet)...
+    _cw_size: Int            // ... and size (a freed font's handle can come back, for another size)
+    _cw: Int                 // a character's width, rounded (`_char_w`)
+    _cwf: Double             // ... and exact (`_char_wf`)
     _rows: Int
     search_text: String      // what's searched for ("": no search)
     search_case: Bool        // match case
@@ -600,7 +604,7 @@ struct CodeEditor : ui.Widget {
     lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
     scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
     minimap: Bool            // the file in small at the right (VS Code's): its colours, where the view is; a click / drag scrolls
-    _mm_segs: List           // per line, its minimap runs ([start col, end col, kind]; null: not worked out)
+    _mm_segs: List           // per line, its minimap runs ([start col, end col, ink]; null: not worked out)
     bracket_match: Bool      // the bracket at the cursor and its pair boxed
     auto_close_brackets: Bool    // ( [ { typed: their closer put after the cursor (auto_close.quirk)
     auto_close_quotes: Bool  // " ' ` too
@@ -731,6 +735,10 @@ struct CodeEditor : ui.Widget {
         self._goal_col = -1
         self._dragging = false
         self._palette = {}
+        self._cw_font = -2
+        self._cw_size = 0
+        self._cw = 8
+        self._cwf = 8.0
         self._rows = 20
         self.search_text = ""
         self.search_case = false
@@ -945,6 +953,7 @@ struct CodeEditor : ui.Widget {
     define set_theme(self, colors: syntax.Theme) -> void {
         self.colors = colors
         self._palette = {}
+        self._mm_segs = []                                 // (their inks: the old colours')
     }
 
     // ----- selection -----
@@ -3842,8 +3851,20 @@ struct CodeEditor : ui.Widget {
     // ----- geometry -----
 
     define _char_w(self) -> Int {
-        if self.font != null { return self.font.width("m") }
-        return 8
+        self._measure_font()
+        return self._cw
+    }
+
+    // The font's character widths, measured once per font (not at each
+    // column placed: thousands a frame).
+    define _measure_font(self) -> void {
+        h := self.font != null ? self.font._h : -1
+        size := self.font != null ? self.font.size : 0
+        if h == self._cw_font and size == self._cw_size { return }
+        self._cw_font = h
+        self._cw_size = size
+        self._cw = self.font != null ? self.font.width("m") : 8
+        self._cwf = self.font != null ? Double(self.font.width("m" * 64)) / 64.0 : 8.0
     }
 
     ---
@@ -3853,8 +3874,8 @@ struct CodeEditor : ui.Widget {
     `_char_w()` (rounded) drifted a pixel every few characters.
     ---
     define _char_wf(self) -> Double {
-        if self.font == null { return 8.0 }
-        return Double(self.font.width("m" * 64)) / 64.0
+        self._measure_font()
+        return self._cwf
     }
 
     --- Where (visual) column `vcol` starts, in pixels from the text's left edge. ---
@@ -3880,6 +3901,8 @@ struct CodeEditor : ui.Widget {
                             sel_s: Pos, sel_e: Pos, has_sel: Bool) -> void {
         mode := self.whitespace
         if mode == "none" or mode == "" { return }
+        // (shown in the selection only: a line outside it has none to look for)
+        if mode == "selection" and (not has_sel or i < sel_s.line or i > sel_e.line) { return }
         n := line.length()
         if n == 0 { return }
         last := n
@@ -4448,12 +4471,15 @@ struct CodeEditor : ui.Widget {
         while self._mm_segs.length() > f { self._mm_segs.pop() }
     }
 
-    // Line `i`'s runs: [start col, end col, kind] for each piece of text that isn't spaces.
+    // Line `i`'s runs: [start col, end col, ink] for each piece of text that
+    // isn't spaces (its kind's colour, faded into the background: worked out
+    // once, not each frame).
     define _mm_line(self, i: Int) -> List {
         while self._mm_segs.length() <= i { self._mm_segs.append(null) }
         got := self._mm_segs[i]
         if got != null { return got }
         line := self.buffer.line(i)
+        bg := self._color("background")
         out := []
         for x in self.highlighter.tokens(self.buffer.lines, i) {
             tk: syntax.Token = x
@@ -4462,7 +4488,7 @@ struct CodeEditor : ui.Widget {
                 piece: String = p
                 if piece != "" and piece != "\t" {
                     a := self._tab_vcol(i, col)
-                    out.append([a, a + piece.length(), tk.kind])
+                    out.append([a, a + piece.length(), ui.mix(bg, self._color(tk.kind), 75)])
                 }
                 col = col + piece.length() + 1
             }
@@ -4507,7 +4533,7 @@ struct CodeEditor : ui.Widget {
                 sg: List = x
                 a: Int = sg[0]
                 if x0 + a >= bx + bw { break }
-                win.rect(x0 + a, y, Int(sg[1]) - a, lh, ui.mix(bg, self._color(String(sg[2])), 75))
+                win.rect(x0 + a, y, Int(sg[1]) - a, lh, Int(sg[2]))
             }
         }
         // (on it: search matches, problems, the change bars at its edge)

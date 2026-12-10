@@ -629,6 +629,14 @@ define test_columns_follow_fractional_char_widths() -> void {
     test.assert_true(font.width("m") * 40 - text_w >= 4)          // (the old way's drift)
     gap := ed._col_x(40) - text_w
     test.assert_true(gap >= -1 and gap <= 1, "caret " + String(ed._col_x(40)) + " text " + String(text_w))
+    // (the widths are measured once per font: another font — zoomed — is measured again)
+    big := window.load_font(path, 26)
+    ed.font = big
+    test.assert_eq(ed._char_w(), big.width("m"))
+    gap = ed._col_x(40) - big.width("a" * 40)
+    test.assert_true(gap >= -1 and gap <= 1, "zoomed: caret " + String(ed._col_x(40)) + " text " + String(big.width("a" * 40)))
+    ed.font = null
+    test.assert_eq(ed._char_w(), 8)
     w.close()
 }
 
@@ -1986,7 +1994,13 @@ define test_minimap() -> void {
     test.assert_true(ed._wrap_cols() < cols)                          // (the text's room is less)
     ed.draw(app.win, app.theme)
     runs := ed._mm_line(1)
-    test.assert_eq(String(runs), String([[4, 5, "plain"], [6, 8, "operator"], [9, 10, "number"]]))
+    // (each run's ink: its kind's colour faded into the background, worked out once)
+    ink := fn(kind) { return ui.mix(ed._color("background"), ed._color(String(kind)), 75) }
+    test.assert_eq(String(runs), String([[4, 5, ink("plain")], [6, 8, ink("operator")], [9, 10, ink("number")]]))
+    // Another theme: the runs' inks are the new colours.
+    ed.set_theme(syntax.light())
+    ed.draw(app.win, app.theme)
+    test.assert_eq(String(ed._mm_line(1)), String([[4, 5, ink("plain")], [6, 8, ink("operator")], [9, 10, ink("number")]]))
     // A click low on it: the view there (that line in its middle).
     box := ed._mm_box()
     test.assert_eq(ed.pointer_at(Int(box[0]) + 5, Int(box[1]) + 5), "arrow")
@@ -2026,7 +2040,7 @@ define test_minimap() -> void {
     ed.move_to(P(1, 0))
     typed(app, "yy ")
     ed.draw(app.win, app.theme)
-    test.assert_eq(String((ed._mm_line(1)[0] as List)), String([0, 2, "plain"]))
+    test.assert_eq(String((ed._mm_line(1)[0] as List)), String([0, 2, ink("plain")]))
     // Narrow: none.
     ed.width = 300
     test.assert_eq(ed._mm_w(), 0)
