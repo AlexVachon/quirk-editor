@@ -1,0 +1,317 @@
+// editor: CodeEditor — editing: insert, apply_edits, delete, undo / redo, the clipboard, Enter / Backspace, indenting, comments
+
+use window
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { _min, _leading_ws, _closers }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    define select_all(self) -> void {
+        self.select(Pos(0, 0), self.buffer.end())
+    }
+
+    // ----- editing -----
+
+    --- Type `s` at the cursor (replacing the selection), as typing does. ---
+    define insert(self, s: String) -> void {
+        before := self.cursor.copy()
+        end := self.cursor
+        if self.has_selection() {
+            // Replacing the selection: one undo step.
+            self.buffer.seal()
+            st := self.selection_start()
+            self.buffer.delete(self.cursor, self.anchor, cursor=before, group=true)
+            end = self.buffer.insert(st, s, cursor=before, group=true)
+            // A letter typed over a selection: the rest of the word joins this step.
+            if s.length() != 1 or s == " " or s == "\n" { self.buffer.seal() }
+        } else {
+            typing := s.length() == 1 and s != "\n"
+            end = self.buffer.insert(self.cursor, s, cursor=before, group=typing)
+            if not typing or s == " " { self.buffer.seal() }     // a word typed: its own undo step
+        }
+        self.cursor = end
+        self.anchor = end.copy()
+        self._changed()
+    }
+
+    ---
+    Replace ranges of the text: `edits` are [start line, start col, end
+    line, end col, new text] (0-based; a rename's, a formatter's), applied
+    as one undo step. The cursor stays where it was in the text (inside a
+    replaced range: at the same distance into the new text).
+    ---
+    define apply_edits(self, edits: List) -> void {
+        if edits.length() == 0 { return }
+        sorted := []
+        for x in edits { sorted.append(x) }
+        sorted.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            xl: Int = x[0]
+            yl: Int = y[0]
+            if xl != yl { return yl - xl }
+            xc: Int = x[1]
+            yc: Int = y[1]
+            return yc - xc
+        })                                            // (the last first: the earlier places don't move)
+        cur := self.cursor.copy()
+        self.extra = []
+        self.buffer.begin_batch()
+        for x in sorted {
+            e: List = x
+            sl: Int = e[0]
+            sc: Int = e[1]
+            el: Int = e[2]
+            ec: Int = e[3]
+            text := String(e[4])
+            a := Pos(sl, sc)
+            b := Pos(el, ec)
+            self.buffer.delete(a, b, cursor=cur, group=true)
+            self.buffer.insert(a, text, cursor=cur, group=true)
+            // The cursor follows (one-line edits on its line before it).
+            if sl == el and sl == cur.line and not text.contains("\n") {
+                if cur.col >= ec {
+                    cur = Pos(cur.line, cur.col + text.length() - (ec - sc))
+                } elif cur.col > sc {
+                    cur = Pos(cur.line, sc + _min(cur.col - sc, text.length()))
+                }
+            }
+        }
+        self.buffer.end_batch()
+        self.cursor = self.buffer.clamp(cur)
+        self.anchor = self.cursor.copy()
+        self._changed()
+    }
+
+    --- Remove the selection (if any); true when there was one. ---
+    define delete_selection(self) -> Bool {
+        if not self.has_selection() { return false }
+        st := self.selection_start()
+        self.buffer.delete(self.cursor, self.anchor, cursor=self.cursor.copy())
+        self.cursor = st
+        self.anchor = st.copy()
+        self._changed()
+        return true
+    }
+
+    define undo(self) -> Bool {
+        p := self.buffer.undo()
+        if p == null { return false }
+        self.cursor = self.buffer.clamp(p)
+        self.anchor = self.cursor.copy()
+        self._changed()
+        return true
+    }
+
+    define redo(self) -> Bool {
+        p := self.buffer.redo()
+        if p == null { return false }
+        self.cursor = self.buffer.clamp(p)
+        self.anchor = self.cursor.copy()
+        self._changed()
+        return true
+    }
+
+    define copy(self) -> void {
+        if self.has_selection() {
+            window.set_clipboard(self.selected_text())
+        } else {
+            window.set_clipboard(self.buffer.line(self.cursor.line) + "\n")     // the whole line
+        }
+    }
+
+    define cut(self) -> void {
+        self.copy()
+        if not self.delete_selection() { self._delete_lines(self.cursor.line, self.cursor.line) }
+    }
+
+    define paste(self) -> void {
+        s := window.clipboard().replace("\r\n", "\n")
+        if s == "" { return }
+        self.buffer.seal()
+        if not self.has_selection() and s.endswith("\n") and s.find("\n") == s.length() - 1 {
+            // A whole line (copied without a selection): above this one.
+            at := Pos(self.cursor.line, 0)
+            self.buffer.insert(at, s, cursor=self.cursor.copy())
+            self.cursor = Pos(self.cursor.line + 1, self.cursor.col)
+            self.anchor = self.cursor.copy()
+            self._changed()
+            return
+        }
+        self.insert(s)
+        self.buffer.seal()
+    }
+
+    define _newline(self) -> void {
+        self.buffer.seal()
+        line := self.buffer.line(self.cursor.line)
+        indent := _leading_ws(line)
+        before := line.substring(0, self.cursor.col).trim()
+        after := line.substring(self.cursor.col, line.length())
+        last := before.length() > 0 ? before.substring(before.length() - 1, before.length()) : ""
+        unit := " " * self.tab_size
+        if _closers.has(last) {
+            closer := String(_closers[last])
+            if after.trim().startswith(closer) {
+                // Between the brackets: the cursor on a line of its own, the closer below.
+                self.insert("\n" + indent + unit + "\n" + indent)
+                self.cursor = Pos(self.cursor.line - 1, indent.length() + unit.length())
+                self.anchor = self.cursor.copy()
+                self._scroll_to_cursor()
+                return
+            }
+            self.insert("\n" + indent + unit)
+            return
+        }
+        self.insert("\n" + indent)
+    }
+
+    define _backspace(self, word: Bool) -> void {
+        if self.delete_selection() { return }
+        c := self.cursor
+        if c.col == 0 {
+            if c.line == 0 { return }
+            prev := Pos(c.line - 1, self.buffer.line(c.line - 1).length())
+            self.buffer.delete(prev, c, cursor=c.copy())
+            self.cursor = prev
+        } else {
+            line := self.buffer.line(c.line)
+            n := 1
+            if word {
+                n = c.col - self._word_left(line, c.col)
+            } elif line.substring(0, c.col).trim() == "" and c.col % self.tab_size == 0 {
+                n = self.tab_size                                      // a whole indent level
+            }
+            from_pos := Pos(c.line, c.col - n)
+            self.buffer.delete(from_pos, c, cursor=c.copy(), group=not word)
+            self.cursor = from_pos
+        }
+        self.anchor = self.cursor.copy()
+        self._changed()
+    }
+
+    define _delete_forward(self, word: Bool) -> void {
+        if self.delete_selection() { return }
+        c := self.cursor
+        line := self.buffer.line(c.line)
+        if c.col >= line.length() {
+            if c.line + 1 >= self.buffer.line_count() { return }
+            self.buffer.delete(c, Pos(c.line + 1, 0), cursor=c.copy())
+        } else {
+            to := word ? self._word_right(line, c.col) : c.col + 1
+            self.buffer.delete(c, Pos(c.line, to), cursor=c.copy())
+        }
+        self._changed()
+    }
+
+    // The selected lines (or the cursor's): [first, last].
+    define _selected_lines(self) -> List {
+        s := self.selection_start()
+        e := self.selection_end()
+        last := e.line
+        if e.col == 0 and e.line > s.line { last = last - 1 }     // a selection ending at a line's start
+        return [s.line, last]
+    }
+
+    define _indent(self, back: Bool) -> void {
+        self.buffer.seal()
+        if not back and not (self.has_selection() and self.selection_start().line != self.selection_end().line) {
+            if self.has_selection() { self.delete_selection() }
+            n := self.tab_size - (self.cursor.col % self.tab_size)
+            self.insert(" " * n)
+            self.buffer.seal()
+            return
+        }
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        i := first
+        while i <= last {
+            line := self.buffer.line(i)
+            if back {
+                ws := _leading_ws(line)
+                n := ws.length() < self.tab_size ? ws.length() : self.tab_size
+                if n > 0 { self.buffer.delete(Pos(i, 0), Pos(i, n), cursor=self.cursor.copy(), group=true) }
+                if i == self.cursor.line { self.cursor = Pos(i, self.cursor.col - n < 0 ? 0 : self.cursor.col - n) }
+                if i == self.anchor.line { self.anchor = Pos(i, self.anchor.col - n < 0 ? 0 : self.anchor.col - n) }
+            } elif line != "" {
+                self.buffer.insert(Pos(i, 0), " " * self.tab_size, cursor=self.cursor.copy(), group=true)
+                if i == self.cursor.line { self.cursor = Pos(i, self.cursor.col + self.tab_size) }
+                if i == self.anchor.line { self.anchor = Pos(i, self.anchor.col + self.tab_size) }
+            }
+            i = i + 1
+        }
+        self.buffer.seal()
+        self._changed()
+    }
+
+    --- Comment the selected lines out with the language's line comment, or back in. ---
+    define toggle_comment(self) -> void {
+        mark := self.language.line_comment()
+        if mark == "" { return }
+        self.buffer.seal()
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        // All commented already: take them out; else put them in (at the
+        // block's smallest indentation, as VS Code does).
+        all := true
+        indent := 100000
+        i := first
+        while i <= last {
+            line := self.buffer.line(i)
+            if line.trim() != "" {
+                if not line.trim().startswith(mark) { all = false }
+                ws := _leading_ws(line).length()
+                if ws < indent { indent = ws }
+            }
+            i = i + 1
+        }
+        if indent == 100000 { return }
+        i = first
+        while i <= last {
+            line := self.buffer.line(i)
+            grp := true
+            if line.trim() != "" {
+                if all {
+                    at := line.find(mark)
+                    n := mark.length() + (line.substring(at + mark.length(), at + mark.length() + 1) == " " ? 1 : 0)
+                    self.buffer.delete(Pos(i, at), Pos(i, at + n), cursor=self.cursor.copy(), group=grp)
+                    if i == self.cursor.line and self.cursor.col > at { self.cursor = Pos(i, self.cursor.col - n < at ? at : self.cursor.col - n) }
+                    if i == self.anchor.line and self.anchor.col > at { self.anchor = Pos(i, self.anchor.col - n < at ? at : self.anchor.col - n) }
+                } else {
+                    self.buffer.insert(Pos(i, indent), mark + " ", cursor=self.cursor.copy(), group=grp)
+                    if i == self.cursor.line and self.cursor.col >= indent { self.cursor = Pos(i, self.cursor.col + mark.length() + 1) }
+                    if i == self.anchor.line and self.anchor.col >= indent { self.anchor = Pos(i, self.anchor.col + mark.length() + 1) }
+                }
+            }
+            i = i + 1
+        }
+        self.buffer.seal()
+        self._changed()
+    }
+
+    --- Delete Line (Ctrl+Shift+K): the selected lines, or the cursor's. ---
+    define delete_lines(self) -> void {
+        r := self._selected_lines()
+        self._delete_lines(Int(r[0]), Int(r[1]))
+    }
+
+    define _delete_lines(self, first: Int, last: Int) -> void {
+        self.buffer.seal()
+        n := self.buffer.line_count()
+        if last + 1 < n {
+            self.buffer.delete(Pos(first, 0), Pos(last + 1, 0), cursor=self.cursor.copy())
+        } elif first > 0 {
+            self.buffer.delete(Pos(first - 1, self.buffer.line(first - 1).length()), Pos(last, self.buffer.line(last).length()), cursor=self.cursor.copy())
+        } else {
+            self.buffer.delete(Pos(0, 0), self.buffer.end(), cursor=self.cursor.copy())
+        }
+        self.cursor = self.buffer.clamp(Pos(first, self.cursor.col))
+        self.anchor = self.cursor.copy()
+        self.buffer.seal()
+        self._changed()
+    }
+}

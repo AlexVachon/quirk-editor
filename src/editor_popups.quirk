@@ -1,0 +1,343 @@
+// editor: CodeEditor — hover cards, signature help, links under the pointer
+
+use ui
+use window
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .hover use { CardRow, CardStyle, CHIP_PAD, card_rows }
+from .util use { _max, _min, Mark, _is_word }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    --- Where the word under the point (px, py) starts (null: not on a word). ---
+    define word_at(self, px: Int, py: Int) -> Pos {
+        if px < self.x + self._gutter_w() or py < self.y { return null }
+        at := self._at_point(px, py, false)
+        if Bool(at[2]) { return null }                   // (a spacer row)
+        line: Int = at[0]
+        if line >= self.buffer.line_count() { return null }
+        col: Int = at[1]
+        if col < 0 { return null }
+        text := self.buffer.line(line)
+        if col >= text.length() or not _is_word(text[col]) { return null }
+        while col > 0 and _is_word(text[col - 1]) { col = col - 1 }
+        return Pos(line, col)
+    }
+
+    ---
+    Say what the word starting at `at` is (`on_hover` asked), in markdown:
+    the hover card shows it. False (and nothing shown) when the mouse has
+    left the word since, or the text changed.
+    ---
+    define show_hover(self, at: Pos, text: String) -> Bool {
+        h := self._hover_at
+        if h == null or at == null or h.line != at.line or h.col != at.col { return false }
+        self._hover_text = text
+        self._card_scroll = 0
+        return true
+    }
+
+    ---
+    Show a call's signature above the cursor (VS Code's parameter hints):
+    `label` ("define f(a: Int, b: String) -> Int"), the parameter being
+    typed at [active_start, active_end) of it (-1: none) in the accent,
+    underlined; `doc` (markdown) under it. Escape or a click hides it.
+    ---
+    define show_signature(self, label: String, active_start: Int = -1, active_end: Int = -1, doc: String = "") -> void {
+        self._sig = [label, active_start, active_end, doc]
+    }
+
+    define hide_signature(self) -> void {
+        self._sig = null
+    }
+
+    define signature_shown(self) -> Bool {
+        return self._sig != null
+    }
+
+    // The signature card, above the cursor's line (below it if there's no room).
+    define _draw_signature(self, win: window.Window, t: ui.Theme) -> void {
+        if self._sig == null { return }
+        label := String(self._sig[0])
+        a: Int = self._sig[1]
+        b: Int = self._sig[2]
+        doc := String(self._sig[3])
+        pad := 6
+        cw := self._char_w()
+        lh := self._line_h()
+        max_w := _min(self.width - 16, _max(280, 90 * cw))
+        inner := max_w - 2 * pad
+        if inner < 80 { return }
+        key := doc + "|" + String(inner) + "|" + String(t.line())
+        if key != self._sig_key {
+            style := CardStyle(t, fn(kind) { return self._color(String(kind)) }, self.language, cw, lh, tab_size=self.tab_size)
+            self._sig_rows = doc != "" ? card_rows(style, "", -1, doc, inner) : []
+            self._sig_key = key
+        }
+        doc_h := 0
+        doc_w := 0
+        for r in self._sig_rows {
+            row: CardRow = r
+            doc_h = doc_h + row.h
+            if row.w > doc_w { doc_w = row.w }
+        }
+        w := _min(max_w, _max(label.length() * cw, doc_w) + 2 * pad)
+        h := lh + 2 * pad + (doc_h > 0 ? doc_h + 5 : 0)
+        h = _min(h, _max(lh + 2 * pad, self.height / 2))
+        line_y := self.screen_y(self.cursor)
+        // (the parameter typed over the cursor)
+        x := self.screen_x(self.cursor.line, self.cursor.col) - pad - (a >= 0 ? a * cw : 0)
+        if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
+        if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
+        y := line_y - h - 2
+        if y < self.y { y = line_y + lh + 2 }
+        win.clip(x, y, w, h)
+        win.rect(x, y, w, h, ui.mix(t.surface, t.text, 6))
+        win.rect(x, y, w, h, t.border, fill=false)
+        win.clip(x + 1, y + 1, w - 2, h - 2)
+        ty := y + pad + 1
+        tx := x + pad
+        if a >= 0 and b > a and b <= label.length() {
+            self._text(win, label.substring(0, a), tx, ty, self._color("text"))
+            self._text(win, label.substring(a, b), tx + a * cw, ty, t.accent)
+            win.rect(tx + a * cw, ty + lh - 3, (b - a) * cw, 1, t.accent)
+            self._text(win, label.substring(b, label.length()), tx + b * cw, ty, self._color("text"))
+        } else {
+            self._text(win, label, tx, ty, self._color("text"))
+        }
+        if doc_h > 0 {
+            win.rect(x + 1, y + pad + lh + 2, w - 2, 1, t.border)
+            ry := y + pad + lh + 5
+            for r in self._sig_rows {
+                row: CardRow = r
+                rx := x + pad
+                for q in row.runs {
+                    run: List = q
+                    text := String(run[0])
+                    ink: Int = run[1]
+                    weight := String(run[2])
+                    if Bool(run[3]) {
+                        self._text(win, text, rx, ry + 1, ink)
+                        rx = rx + text.length() * cw
+                    } else {
+                        t.draw_text(win, text, rx, ry + 1, ink, weight=weight)
+                        rx = rx + t.text_w(text, weight)
+                    }
+                }
+                ry = ry + row.h
+            }
+        }
+        win.unclip()
+    }
+
+    --- In how many ms the hover card shows (0: it is due; -1: nothing to show). ---
+    define hover_wait(self) -> Int {
+        if self._card_hidden or self._rest_at < 0 or (self._hover_text == "" and self._hover_mark == null) { return -1 }
+        left := self.hover_delay - (window.ticks() - self._rest_at)
+        return left > 0 ? left : 0
+    }
+
+    --- True when the hover card is drawn (the mouse resting on something to say). ---
+    define hover_shown(self) -> Bool {
+        return self.hovered and self.hover_wait() == 0 and not self.completing()
+    }
+
+    --- The rows of the card the last frame drew ([]: none) — for tests. ---
+    define hover_rows(self) -> List {
+        return self._card_box.length() > 0 ? self._card_rows : []
+    }
+
+    --- Close the card until the mouse comes onto something else. ---
+    define hide_hover(self) -> void {
+        if self.hover_wait() >= 0 { self._card_hidden = true }
+        self._card_box = []
+    }
+
+    // The mouse at (px, py) with no button down: what's under it.
+    define _mouse_at(self, px: Int, py: Int) -> void {
+        self._mx = px
+        self._my = py
+        if self._card_box.length() > 0 and self._in_card(px, py) { return }      // (on the card: it stays)
+        w: Pos = null
+        m: Mark = null
+        if not (self._finding() and self.find_bar.contains(px, py)) and px >= self.x + self._gutter_w() {
+            w = self.word_at(px, py)
+            if self.marks.length() > 0 {
+                c := self._char_at(px, py)
+                if c != null { m = self.mark_at(c) }
+            }
+        }
+        key := (w != null ? String(w) : "") + "|" + (m != null ? String(m.line) + ":" + String(m.col) + m.message : "")
+        if key != self._rest_key {
+            self._rest_key = key
+            self._rest_at = (w != null or m != null) ? window.ticks() : -1
+            self._card_hidden = false
+            self._card_scroll = 0
+            self._card_box = []
+            self._hover_mark = m
+        }
+        self._hover_over(w)
+    }
+
+    // The character under the point (null: none, past a line's end).
+    define _char_at(self, px: Int, py: Int) -> Pos {
+        if py < self.y { return null }
+        at := self._at_point(px, py, false)
+        if Bool(at[2]) { return null }
+        line: Int = at[0]
+        if line >= self.buffer.line_count() { return null }
+        col: Int = at[1]
+        if col < 0 or col >= self.buffer.line(line).length() { return null }
+        return Pos(line, col)
+    }
+
+    define _in_card(self, px: Int, py: Int) -> Bool {
+        b := self._card_box
+        if b.length() < 4 { return false }
+        bx: Int = b[0]
+        by: Int = b[1]
+        bw: Int = b[2]
+        bh: Int = b[3]
+        return px >= bx and py >= by and px < bx + bw and py < by + bh
+    }
+
+    ---
+    The word under the mouse while Ctrl is held, when Ctrl+click does
+    something (`on_ctrl_click`): [line, start, end] ([] for none).
+    ---
+    define link_word(self) -> List {
+        at := self._hover_at
+        if not self._ctrl or self.on_ctrl_click == null or at == null or not self.hovered { return [] }
+        if at.line >= self.buffer.line_count() { return [] }
+        line := self.buffer.line(at.line)
+        end := at.col
+        while end < line.length() and _is_word(line[end]) { end = end + 1 }
+        return end > at.col ? [at.line, at.col, end] : []
+    }
+
+    // The link word underlined.
+    define _draw_link(self, win: window.Window, t: ui.Theme) -> void {
+        lw := self.link_word()
+        if lw.length() == 0 { return }
+        line: Int = lw[0]
+        a: Int = lw[1]
+        b: Int = lw[2]
+        row := self.row_of_pos(Pos(line, a))
+        if row < self.top or row > self.top + self._rows_visible() { return }
+        lh := self._line_h()
+        y := self.y + (row - self.top) * lh
+        xa := self.screen_x(line, a)
+        xb := xa + self._col_x(self._vcol(line, b, end=true)) - self._col_x(self._vcol(line, a))
+        win.clip(self.x + self._gutter_w(), self.y, self.width - self._gutter_w(), self.height)
+        win.rect(xa, y + lh - 2, xb - xa, 1, t.accent)
+        win.unclip()
+    }
+
+    // Draw the hover card (when it's due) over the text, above the word (below if no room).
+    define _draw_card(self, win: window.Window, t: ui.Theme) -> void {
+        self._card_box = []
+        if not self.hover_shown() { return }
+        pad := 10
+        bar := 6
+        cw := self._char_w()
+        lh := self._line_h()
+        max_w := _min(self.width - 16, _max(280, 72 * cw))          // (a measure that reads well)
+        inner := max_w - 2 * pad - bar
+        if inner < 80 { return }
+        m := self._hover_mark
+        mark_msg := m != null ? m.message : ""
+        key := self._hover_text + "|" + mark_msg + "|" + String(inner) + "|" + String(t.line())
+        if key != self._card_key {
+            style := CardStyle(t, fn(kind) { return self._color(String(kind)) }, self.language, cw, lh, tab_size=self.tab_size)
+            self._card_rows = card_rows(style, mark_msg, m != null ? self._mark_color(m.level) : -1, self._hover_text, inner)
+            self._card_key = key
+        }
+        rows := self._card_rows
+        if rows.length() == 0 { return }
+        content_w := 0
+        content_h := 0
+        for r in rows {
+            row: CardRow = r
+            rw := row.w + (row.icon >= 0 ? 14 : 0)
+            if rw > content_w { content_w = rw }
+            content_h = content_h + row.h
+        }
+        max_h := _min(self.height - 16, _max(120, 14 * lh))
+        h := _min(max_h, content_h + 2 * pad)
+        view := h - 2 * pad
+        scrolls := content_h > view
+        w := _min(max_w, _max(content_w, 60) + 2 * pad + (scrolls ? bar : 0))
+        if self._card_scroll > content_h - view { self._card_scroll = _max(0, content_h - view) }
+        // Where: at the word (or the mark), above its line if there's room.
+        at := self._hover_at
+        if at == null and m != null { at = Pos(m.line, m.col) }
+        if at == null { return }
+        line_y := self.screen_y(at)
+        x := self.screen_x(at.line, at.col) - pad
+        if x + w > self.x + self.width - 4 { x = self.x + self.width - 4 - w }
+        if x < self.x + self._gutter_w() { x = self.x + self._gutter_w() }
+        y := line_y - h - 2
+        if y < self.y { y = line_y + lh + 2 }
+        if y + h > self.y + self.height { y = _max(self.y, self.y + self.height - h) }
+        win.clip(x, y, w, h)
+        win.rect(x, y, w, h, ui.mix(t.surface, t.text, 6))
+        win.rect(x, y, w, h, t.border, fill=false)
+        win.clip(x + 1, y + 2, w - 2, h - 4)
+        ry := y + pad - self._card_scroll
+        for r in rows {
+            row: CardRow = r
+            if ry + row.h >= y and ry < y + h {
+                rx := x + pad
+                if row.kind == "rule" {
+                    win.rect(x + 1, ry + row.h / 2, w - 2, 1, ui.mix(t.surface, t.text, 22))
+                } else {
+                    if row.icon >= 0 {
+                        win.rect(rx, ry + (row.h - 8) / 2, 8, 8, row.icon)
+                        rx = rx + 14
+                    }
+                    for p in row.runs {
+                        run: List = p
+                        text := String(run[0])
+                        ink: Int = run[1]
+                        weight := String(run[2])
+                        mono: Bool = run[3]
+                        chip := run.length() > 4 and run[4] == true
+                        if chip {
+                            // (inline code: on a box of its own, room around it kept by the layout)
+                            win.round_rect(rx + 1, ry + 1, text.length() * cw + 2 * CHIP_PAD - 2, row.h - 3, 3, ui.mix(t.surface, t.text, 13))
+                            rx = rx + CHIP_PAD
+                        }
+                        if mono {
+                            self._text(win, text, rx, ry + (row.h - lh) / 2, ink)
+                            rx = rx + text.length() * cw + (chip ? CHIP_PAD : 0)
+                        } else {
+                            t.draw_text(win, text, rx, ry + (row.kind == "text" ? (row.h - t.line()) / 2 : 1), ink, weight=weight)
+                            rx = rx + t.text_w(text, weight)
+                        }
+                    }
+                }
+            }
+            ry = ry + row.h
+        }
+        if scrolls {
+            track := h - 4
+            thumb := _max(16, track * view / content_h)
+            ty := y + 2 + (track - thumb) * self._card_scroll / (content_h - view)
+            win.clip(x, y, w, h)
+            win.rect(x + w - bar - 1, ty, bar - 2, thumb, ui.mix(t.surface, t.text, 30))
+        }
+        win.unclip()
+        self._card_box = [x, y, w, h]
+    }
+
+    // The mouse is on the word starting at `w` (null: none): a new one is asked about.
+    define _hover_over(self, w: Pos) -> void {
+        h := self._hover_at
+        if w == null and h == null { return }
+        if w != null and h != null and w.line == h.line and w.col == h.col { return }
+        self._hover_at = w
+        self._hover_text = ""
+        if w != null and self.on_hover != null { self.on_hover(self, w) }
+    }
+}

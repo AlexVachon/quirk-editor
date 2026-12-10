@@ -1,0 +1,330 @@
+// editor: CodeEditor — drawing a frame
+
+use ui
+use window
+use syntax
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+from .buffer use { Pos }
+from .util use { Sel, Found, _max, Mark }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    define _color(self, kind: String) -> Int {
+        if not self._palette.has(kind) { self._palette[kind] = window.hex(self.colors.color(kind)) }
+        return Int(self._palette[kind])
+    }
+    // (draw's body: CodeEditor.draw calls it)
+    define _draw_editor(self, win: window.Window, t: ui.Theme) -> void {
+        if self._center_next and self.height > 0 { self._center_cursor() }
+        lh := self._line_h()
+        cw := self._char_w()
+        gw := self._gutter_w()
+        win.rect(self.x, self.y, self.width, self.height, self._color("background"))
+        win.rect(self.x, self.y, gw, self.height, self._color("gutter"))
+        rows := self._rows_visible() + 1
+        sel_s := self.selection_start()
+        sel_e := self.selection_end()
+        has_sel := self.has_selection()
+        text_x := self.x + gw + 4
+        self._theme = t
+        first := self._line_of_row(self.top)                  // (the first line shown)
+        mi := self.matches.length() > 0 ? self._first_match_from(Pos(first, 0)) : 0
+        ki := 0
+        find_bg := self._find_color("find_match", "#623315")
+        find_cur := self._find_color("find_current", "#9e6a03")
+        win.clip(self.x, self.y, self.width, self.height)
+        // (the blocks that fold: their arrows, the mouse in the gutter; the folded ones' always)
+        fold_starts: Map = null
+        if self._can_fold() and (self.folds.length() > 0 or (self.hovered and self._mx < self.x + gw)) {
+            fold_starts = {}
+            if self.hovered and self._mx < self.x + gw {
+                for x in self._blocks() {
+                    fr: List = x
+                    fold_starts.set(String(fr[0]), true)
+                }
+            }
+        }
+        r := 0
+        ci := 0
+        while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) < first { ci = ci + 1 }
+        bi := 0
+        while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) < first { bi = bi + 1 }
+        hi := 0
+        while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) < first { hi = hi + 1 }
+        ai := 0
+        self._action_boxes = []
+        // Wrapping: a row is a piece of its line — drawn as the line shifted
+        // left (scroll_x: the piece's start) and clipped to the piece; the
+        // line's marks, matches... again on each of its rows (their indexes kept).
+        wrapping := self._wrapping()
+        if wrapping { self._layout() }
+        keep_sx := self.scroll_x
+        // (the name at the cursor's uses, shaded; the bracket there and its pair, boxed)
+        occ := self._occurrences_now(first, self._line_of_row(self.top + rows))
+        oi := 0
+        occ_bg := ui.mix(self._color("selection"), self._color("background"), 45)      // (the theme's, light or dark)
+        bm: List = self.bracket_match and not has_sel ? self.matching_bracket() : null
+        bm_ink := self._color("gutter_text")
+        saved := [0, 0, 0, 0, 0]
+        while r < rows {
+            y := self.y + r * lh
+            i := self.top + r
+            seg: List = null
+            if wrapping {
+                seg = self._row_piece(i)
+                if seg == null { break }
+                i = Int(seg[0])
+            } elif self.spacers.length() > 0 or self._hidden.length() > 0 {   // (the rows aren't the lines)
+                lr := self.line_at_row(i)
+                i = lr[0]
+                if Bool(lr[1]) {
+                    self._draw_spacer(win, gw, y, lh)
+                    r = r + 1
+                    continue
+                }
+            }
+            if i >= self.buffer.line_count() { break }
+            line := self.buffer.line(i)
+            first_row := seg == null or Bool(seg[3])
+            last_row := seg == null or Bool(seg[4])
+            if wrapping {
+                if first_row {
+                    saved = [bi, ci, hi, mi, ki]
+                } else {
+                    bi = saved[0]
+                    ci = saved[1]
+                    hi = saved[2]
+                    mi = saved[3]
+                    ki = saved[4]
+                }
+                self.scroll_x = self._col_x(self._vcol(i, Int(seg[1]))) - self._piece_indent(i, first_row)
+            }
+            colored := false
+            while bi < self.line_colors.length() and Int((self.line_colors[bi] as List)[0]) <= i {
+                lc: List = self.line_colors[bi]
+                if Int(lc[0]) == i {
+                    win.rect(self.x + gw, y, self.width - gw, lh, Int(lc[1]))
+                    win.rect(self.x, y, gw - 6, lh, ui.mix(Int(lc[1]), self._color("gutter"), 50))
+                    colored = true
+                }
+                bi = bi + 1
+            }
+            while ci < self.line_changes.length() and Int((self.line_changes[ci] as List)[0]) <= i {
+                ch: List = self.line_changes[ci]
+                if Int(ch[0]) == i and first_row { self._change_bar(win, String(ch[1]), self.x + gw - 5, y, lh) }
+                ci = ci + 1
+            }
+            if i == self.stopped_line {
+                win.rect(self.x + gw, y, self.width - gw, lh, self._find_color("debug_line", "#4b4b18"))
+            } elif i == self.cursor.line and not has_sel and self.focused and not colored {
+                win.rect(self.x + gw, y, self.width - gw, lh, self._color("line"))
+            }
+            if first_row { self._draw_debug_marks(win, i, y, lh) }
+            if self.line_numbers and first_row {
+                num := String(i + 1)
+                num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
+                self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
+            }
+            if i == self.lightbulb_line and first_row {
+                self._draw_lightbulb(win, y, lh)
+            } elif fold_starts != null and first_row {
+                self._draw_fold_arrow(win, i, y, lh, fold_starts)
+            }
+            if wrapping {
+                // (this row's piece only: the next piece's text isn't drawn after it)
+                end_x := last_row ? self.x + self.width : text_x + self._col_x(self._vcol(i, Int(seg[2]))) - self.scroll_x
+                // (broken after a space: half a cell less — the next piece's first glyph can lean into the edge)
+                if not last_row and Int(seg[2]) > 0 and line[Int(seg[2]) - 1] == " " { end_x = end_x - cw / 2 }
+                from_x := first_row ? self.x + gw : text_x + self._piece_indent(i, false) - 2     // (the indent: nothing of the line in it)
+                win.clip(from_x, y, end_x - from_x, lh)
+            } else {
+                win.clip(self.x + gw, self.y, self.width - gw, self.height)
+            }
+            while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) <= i {
+                hl: List = self.highlights[hi]
+                if Int(hl[0]) == i {
+                    a := self._vcol(i, Int(hl[1]))
+                    b := self._vcol(i, Int(hl[2]), end=true)
+                    if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, Int(hl[3])) }
+                }
+                hi = hi + 1
+            }
+            if mi < self.matches.length() {
+                while mi < self.matches.length() {
+                    f: Found = self.matches[mi]
+                    if f.start.line < i {
+                        mi = mi + 1
+                        continue
+                    }
+                    if f.start.line > i { break }
+                    a := self._vcol(i, f.start.col)
+                    b := self._vcol(i, f.end.col, end=true)
+                    is_cur := has_sel and f.start.same(sel_s) and f.end.same(sel_e)
+                    win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, is_cur ? find_cur : find_bg)
+                    mi = mi + 1
+                }
+            }
+            while oi < occ.length() and Int((occ[oi] as List)[0]) < i { oi = oi + 1 }
+            ok := oi
+            while ok < occ.length() and Int((occ[ok] as List)[0]) == i {
+                o: List = occ[ok]
+                a := self._vcol(i, Int(o[1]))
+                b := self._vcol(i, Int(o[2]), end=true)
+                win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, occ_bg)
+                ok = ok + 1
+            }
+            if bm != null {
+                for x0 in bm {
+                    bp: Pos = x0
+                    if bp.line == i {
+                        a := self._vcol(i, bp.col)
+                        win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(a + 1) - self._col_x(a), lh, bm_ink, fill=false)
+                    }
+                }
+            }
+            for x1 in self.snippet {                         // (a snippet's places still to fill: boxed)
+                st: List = x1
+                sp: Pos = st[1]
+                ep: Pos = st[2]
+                if sp.line == i and Int(st[0]) != 0 {
+                    a := self._vcol(i, sp.col)
+                    b := ep.line == i ? self._vcol(i, ep.col, end=true) : self._vcol(i, line.length())
+                    win.rect(text_x + self._col_x(a) - self.scroll_x, y, _max(self._col_x(b) - self._col_x(a), 2), lh, bm_ink, fill=false)
+                }
+            }
+            if has_sel and i >= sel_s.line and i <= sel_e.line and self.match_index() < 0 {
+                a := i == sel_s.line ? self._vcol(i, sel_s.col) : 0
+                b := i == sel_e.line ? self._vcol(i, sel_e.col, end=true) : self._vcol(i, line.length()) + 1
+                if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
+            }
+            self._draw_whitespace(win, i, line, y, lh, text_x, sel_s, sel_e, has_sel)
+            hints: List = self.inlay_hints.length() > 0 and self._hints_at.has(String(i)) ? self._hints_at[String(i)] : null
+            for tk in self.highlighter.tokens(self.buffer.lines, i) {
+                tok: syntax.Token = tk
+                cuts := [tok.start]                                  // (a hint inside the token: drawn in two)
+                if hints != null {
+                    for hx in hints {
+                        hc: Int = (hx as List)[0]
+                        if hc > tok.start and hc < tok.end { cuts.append(hc) }
+                    }
+                }
+                cuts.append(tok.end)
+                far := false
+                for ci: Int in 0..(cuts.length() - 1) {
+                    a: Int = cuts[ci]
+                    piece := line.substring(a, Int(cuts[ci + 1]))
+                    if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
+                    px := text_x + self._col_x(self._vcol(i, a)) - self.scroll_x
+                    if px > self.x + self.width {
+                        far = true
+                        break
+                    }
+                    self._text(win, piece, px, y + 1, self._color(tok.kind))
+                }
+                if far { break }
+            }
+            if hints != null { self._draw_hints(win, i, hints, text_x, y, lh) }
+            while ki < self.marks.length() {
+                mk: Mark = self.marks[ki]
+                if mk.line < i {
+                    ki = ki + 1
+                    continue
+                }
+                if mk.line > i { break }
+                span := self._mark_span(mk)
+                a := self._vcol(i, Int(span[0]))
+                b := self._vcol(i, Int(span[1]), end=true)
+                self._squiggle(win, text_x + self._col_x(a) - self.scroll_x, y + lh - 2, _max(cw, self._col_x(b) - self._col_x(a)), self._mark_color(mk.level))
+                ki = ki + 1
+            }
+            caret_on := self.focused and not (self._finding() and self.find_bar.active)
+            for x in self.extra {
+                sl: Sel = x
+                if not sl.empty() {
+                    s0 := sl.start()
+                    s1 := sl.end()
+                    if i >= s0.line and i <= s1.line {
+                        a := i == s0.line ? self._vcol(i, s0.col) : 0
+                        b := i == s1.line ? self._vcol(i, s1.col, end=true) : self._vcol(i, line.length()) + 1
+                        if b > a { win.rect(text_x + self._col_x(a) - self.scroll_x, y, self._col_x(b) - self._col_x(a), lh, self._color("selection")) }
+                    }
+                }
+                if caret_on and sl.cursor.line == i {
+                    win.rect(text_x + self._col_x(self._vcol(i, sl.cursor.col, end=true)) - self.scroll_x, y, 2, lh, self._color("cursor"))
+                }
+            }
+            if self.folds.length() > 0 and last_row and self.folded_at(i) { self._draw_fold_dots(win, i, y, lh) }
+            if ai < self.line_actions.length() and last_row {
+                while ai < self.line_actions.length() and Int((self.line_actions[ai] as List)[0]) < i { ai = ai + 1 }
+                if ai < self.line_actions.length() and Int((self.line_actions[ai] as List)[0]) == i { self._draw_line_actions(win, i, y, lh, (self.line_actions[ai] as List)[1]) }
+            }
+            if i == self.cursor.line and caret_on {
+                cx := text_x + self._col_x(self._vcol(i, self.cursor.col, end=true)) - self.scroll_x
+                win.rect(cx, y, 2, lh, self._color("cursor"))
+            }
+            win.clip(self.x, self.y, self.width, self.height)
+            r = r + 1
+        }
+        self.scroll_x = keep_sx
+        win.unclip()
+        self._rows = self._rows_visible()
+        // (the pinned lines and the bars first: the find bar over them — it stays as the text scrolls)
+        self._draw_sticky(win, t)
+        self._draw_minimap(win, t)
+        self._draw_scrollbars(win, t)
+        if self._finding() { self.find_bar.draw(win, t) }
+        if not self.focused { self._ctrl = false }          // (its key_up went elsewhere)
+        self._draw_link(win, t)
+        self._draw_peek(win, t)
+        self._draw_card(win, t)
+        self._draw_signature(win, t)
+        self._draw_completions(win, t)
+    }
+
+    // A spacer row: no text, a faint diagonal hatch (VS Code's diff padding).
+    define _draw_spacer(self, win: window.Window, gw: Int, y: Int, lh: Int) -> void {
+        bg := self._color("background")
+        ink := self._find_color("diff_spacer", "#3a3d41")
+        x0 := self.x + gw
+        w := self.width - gw
+        win.clip(x0, y, w, lh)
+        k := -lh
+        while k < w {
+            win.line(x0 + k, y + lh, x0 + k + lh, y, ink)
+            k = k + 8
+        }
+        win.clip(self.x, self.y, self.width, self.height)
+    }
+
+    // A line's change bar at x (3 px), or the deleted wedge across its top edge.
+    define _change_bar(self, win: window.Window, kind: String, x: Int, y: Int, lh: Int) -> void {
+        if kind == "added" {
+            win.rect(x, y, 3, lh, self._find_color("added", "#2ea043"))
+        } elif kind == "modified" {
+            win.rect(x, y, 3, lh, self._find_color("modified", "#0078d4"))
+        } elif kind == "deleted" {
+            ink := self._find_color("deleted", "#f85149")
+            for k: Int in 0..5 {
+                win.line(x, y - 4 + k, x + k, y - 4 + k, ink)
+                win.line(x, y + k, x + 4 - k, y + k, ink)
+            }
+        }
+    }
+
+    define _find_color(self, kind: String, fallback: String) -> Int {
+        if not self._palette.has(kind) {
+            self._palette[kind] = window.hex(self.colors.colors.has(kind) ? self.colors.color(kind) : fallback)
+        }
+        return Int(self._palette[kind])
+    }
+
+    define _text(self, win: window.Window, s: String, x: Int, y: Int, color: Int) -> void {
+        if self.font != null {
+            win.text(s, x, y, color, font=self.font)
+        } else {
+            win.text(s, x, y, color)
+        }
+    }
+}

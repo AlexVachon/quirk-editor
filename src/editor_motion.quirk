@@ -1,0 +1,231 @@
+// editor: CodeEditor — moving by characters, words, lines; columns and tabs; scrolling to the cursor
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { _max, _is_word, _leading_ws, _wrap_indent }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- moving -----
+
+    define _word_left(self, line: String, col: Int) -> Int {
+        i := col
+        while i > 0 and not _is_word(line[i - 1]) { i = i - 1 }
+        while i > 0 and _is_word(line[i - 1]) { i = i - 1 }
+        return i
+    }
+
+    define _word_right(self, line: String, col: Int) -> Int {
+        i := col
+        n := line.length()
+        while i < n and not _is_word(line[i]) { i = i + 1 }
+        while i < n and _is_word(line[i]) { i = i + 1 }
+        return i
+    }
+
+    define _left(self, word: Bool) -> Pos {
+        c := self.cursor
+        if c.col > 0 { return Pos(c.line, word ? self._word_left(self.buffer.line(c.line), c.col) : c.col - 1) }
+        if c.line > 0 {
+            l := self.folds.length() > 0 ? self._shown_step(c.line, -1) : c.line - 1     // (over a folded block)
+            return Pos(l, self.buffer.line(l).length())
+        }
+        return c
+    }
+
+    define _right(self, word: Bool) -> Pos {
+        c := self.cursor
+        line := self.buffer.line(c.line)
+        if c.col < line.length() { return Pos(c.line, word ? self._word_right(line, c.col) : c.col + 1) }
+        if c.line + 1 < self.buffer.line_count() {
+            if self.folds.length() > 0 {
+                l := self._shown_step(c.line, 1)
+                return l > c.line ? Pos(l, 0) : Pos(c.line, line.length())
+            }
+            return Pos(c.line + 1, 0)
+        }
+        return c
+    }
+
+    // Up / down keep the column they started from (across short lines).
+    define _vertical(self, lines: Int, keep: Bool) -> void {
+        if self._wrapping() {
+            // (by the rows shown: a long line is several; the goal: a column within the row)
+            here := self._row_piece(self.row_of_pos(self.cursor))
+            start := here != null ? self._vcol(self.cursor.line, Int(here[1])) : 0
+            lead := here != null and not Bool(here[3]) ? _wrap_indent(self.buffer.line(self.cursor.line), self._wrap_cols(), self.tab_size) : 0
+            want := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col, end=true) - start + lead
+            row := self.row_of_pos(self.cursor) + lines
+            if row < 0 {
+                self.move_to(Pos(0, 0), keep)
+            } elif row >= self.row_count() {
+                self.move_to(self.buffer.end(), keep)
+            } else {
+                e := self._row_piece(row)
+                ln: Int = e[0]
+                a: Int = e[1]
+                b: Int = e[2]
+                lead2 := Bool(e[3]) ? 0 : _wrap_indent(self.buffer.line(ln), self._wrap_cols(), self.tab_size)
+                col := self._col_at_vcol(ln, self._vcol(ln, a) + _max(0, want - lead2))
+                most := Bool(e[4]) ? b : (b > a ? b - 1 : a)
+                if col > most { col = most }
+                if col < a { col = a }
+                self.move_to(Pos(ln, col), keep)
+            }
+            self._goal_col = want
+            return
+        }
+        goal := self._goal_col >= 0 ? self._goal_col : self._vcol(self.cursor.line, self.cursor.col, end=true)
+        target := self.cursor.line + lines
+        if self.folds.length() > 0 {
+            // (by the rows shown: a folded block is one)
+            row := self.row_of(self.cursor.line) + lines
+            if row < 0 {
+                target = -1
+            } elif row >= self.row_count() {
+                target = self.buffer.line_count()
+            } else {
+                target = self._line_of_row(row)
+            }
+        }
+        if target < 0 {
+            self.move_to(Pos(0, 0), keep)
+        } elif target >= self.buffer.line_count() {
+            self.move_to(self.buffer.end(), keep)
+        } else {
+            self.move_to(Pos(target, self._col_at_vcol(target, goal)), keep)
+        }
+        self._goal_col = goal
+    }
+
+    define _home(self, keep: Bool) -> void {
+        // (wrapping: a later row's start first, then the line's)
+        e := self._row_piece(self.row_of_pos(self.cursor))
+        if e != null and not Bool(e[3]) and self.cursor.col != Int(e[1]) {
+            self.move_to(Pos(self.cursor.line, Int(e[1])), keep)
+            return
+        }
+        line := self.buffer.line(self.cursor.line)
+        first := _leading_ws(line).length()
+        self.move_to(Pos(self.cursor.line, self.cursor.col == first ? 0 : first), keep)   // first non-blank, then column 0
+    }
+
+    // End: the line's end — wrapping, its row's end first (before the
+    // space it broke after: the next row starts at the piece's end).
+    define _end(self, keep: Bool) -> void {
+        n := self.buffer.line(self.cursor.line).length()
+        e := self._row_piece(self.row_of_pos(self.cursor))
+        if e != null and not Bool(e[4]) {
+            row_end := _max(Int(e[1]), Int(e[2]) - 1)
+            if self.cursor.col != row_end {
+                self.move_to(Pos(self.cursor.line, row_end), keep)
+                return
+            }
+        }
+        self.move_to(Pos(self.cursor.line, n), keep)
+    }
+
+    // The column on screen of character `col` of line `line` (tabs: to the next stop).
+    ---
+    The column on screen of character `col` of line `line`: tabs to the
+    next stop, an inlay hint's width added for each hint before it — one
+    at `col` too (the character there drawn after it), unless `end` (where
+    a range ends, the cursor: before it).
+    ---
+    define _vcol(self, line: Int, col: Int, end: Bool = false) -> Int {
+        v := self._tab_vcol(line, col)
+        if self.inlay_hints.length() == 0 { return v }
+        k := String(line)
+        if not self._hints_at.has(k) { return v }
+        for x in self._hints_at[k] as List {
+            h: List = x
+            hc: Int = h[0]
+            if hc < col or (hc == col and not end) { v = v + String(h[1]).length() }
+        }
+        return v
+    }
+
+    define _tab_vcol(self, line: Int, col: Int) -> Int {
+        s := self.buffer.line(line)
+        if not s.contains("\t") { return col }
+        v := 0
+        i := 0
+        while i < col and i < s.length() {
+            v = s[i] == "\t" ? v + self.tab_size - (v % self.tab_size) : v + 1
+            i = i + 1
+        }
+        return v
+    }
+
+    // The character at screen column `vcol` (on a hint: the hint's column).
+    define _col_at_vcol(self, line: Int, vcol: Int) -> Int {
+        k := String(line)
+        if self.inlay_hints.length() == 0 or not self._hints_at.has(k) { return self._col_at_tab_vcol(line, vcol) }
+        moved := 0
+        for x in self._hints_at[k] as List {
+            h: List = x
+            hc: Int = h[0]
+            w := String(h[1]).length()
+            at := self._tab_vcol(line, hc) + moved
+            if vcol < at { break }
+            if vcol < at + w { return hc }
+            moved = moved + w
+        }
+        return self._col_at_tab_vcol(line, vcol - moved)
+    }
+
+    define _col_at_tab_vcol(self, line: Int, vcol: Int) -> Int {
+        s := self.buffer.line(line)
+        if not s.contains("\t") { return vcol > s.length() ? s.length() : vcol }
+        v := 0
+        i := 0
+        while i < s.length() {
+            w := s[i] == "\t" ? self.tab_size - (v % self.tab_size) : 1
+            if v + w > vcol { return v + w - vcol <= vcol - v ? i + 1 : i }
+            v = v + w
+            i = i + 1
+        }
+        return s.length()
+    }
+
+    define _rows_visible(self) -> Int {
+        n := self.height / self._line_h()
+        return n < 1 ? 1 : n
+    }
+
+    --- The text position under the point (px, py). ---
+    define pos_at(self, px: Int, py: Int) -> Pos {
+        at := self._at_point(px, py, true)
+        line: Int = at[0]
+        if line < 0 { return Pos(0, 0) }
+        if line >= self.buffer.line_count() { return self.buffer.end() }
+        col: Int = at[1]
+        return Pos(line, col < 0 ? 0 : col)
+    }
+
+    define _scroll_to_cursor(self) -> void {
+        self._reveal(self.cursor.line)                     // (a folded block the cursor went into opens)
+        rows := self._rows_visible()
+        row := self.row_of_pos(self.cursor)
+        if row < self.top { self.top = row }
+        if row >= self.top + rows { self.top = row - rows + 1 }
+        if self.top < 0 { self.top = 0 }
+        if self._wrapping() {
+            self.scroll_x = 0                              // (nothing to scroll sideways: it wraps)
+            return
+        }
+        text_w := self.width - self._gutter_w() - 8 - self._right_w()
+        x := self._col_x(self._vcol(self.cursor.line, self.cursor.col, end=true))
+        if x < self.scroll_x { self.scroll_x = x }
+        if text_w > 0 and x > self.scroll_x + text_w - self._char_w() { self.scroll_x = x - text_w + self._char_w() * 4 }
+        if self.scroll_x < 0 { self.scroll_x = 0 }
+    }
+
+    define scroll_by(self, lines: Int) -> void {
+        self.top = self.top + lines
+        max_top := self.row_count() - 1
+        if self.top > max_top { self.top = max_top }
+        if self.top < 0 { self.top = 0 }
+    }
+}

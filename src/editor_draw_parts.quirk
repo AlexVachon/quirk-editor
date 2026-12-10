@@ -1,0 +1,326 @@
+// editor: CodeEditor — drawing the smaller parts: the font's measures, whitespace, fold arrows, sticky lines, the lightbulb, debug marks, hints, line actions
+
+use ui
+use window
+use syntax
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+from .buffer use { Pos }
+from .util use { _max }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- geometry -----
+
+    define _char_w(self) -> Int {
+        self._measure_font()
+        return self._cw
+    }
+
+    // The font's character widths, measured once per font (not at each
+    // column placed: thousands a frame).
+    define _measure_font(self) -> void {
+        h := self.font != null ? self.font._h : -1
+        size := self.font != null ? self.font.size : 0
+        if h == self._cw_font and size == self._cw_size { return }
+        self._cw_font = h
+        self._cw_size = size
+        self._cw = self.font != null ? self.font.width("m") : 8
+        self._cwf = self.font != null ? Double(self.font.width("m" * 64)) / 64.0 : 8.0
+    }
+
+    ---
+    A character's exact width (a fraction of a pixel at most screen
+    scales: 15 px JetBrains Mono at 125% is 9.0 logical px only rounded).
+    Columns are placed with it, the way the font places its glyphs —
+    `_char_w()` (rounded) drifted a pixel every few characters.
+    ---
+    define _char_wf(self) -> Double {
+        self._measure_font()
+        return self._cwf
+    }
+
+    --- Where (visual) column `vcol` starts, in pixels from the text's left edge. ---
+    define _col_x(self, vcol: Int) -> Int {
+        return Int(Double(vcol) * self._char_wf() + 0.5)
+    }
+
+    define _line_h(self) -> Int {
+        if self.font != null { return self.font.line_height + 2 }
+        return 18
+    }
+
+    define _gutter_w(self) -> Int {
+        if not self.line_numbers { return 2 * self._char_w() + self._fold_w() }     // (the change bars' room)
+        digits := String(self.buffer.line_count()).length()
+        if digits < 3 { digits = 3 }
+        return (digits + 3) * self._char_w() + self._fold_w()
+    }
+
+    // Line `i`'s spaces and tabs as `whitespace` says: a dot in a space's
+    // cell, an arrow across a tab's (row y; text at text_x).
+    define _draw_whitespace(self, win: window.Window, i: Int, line: String, y: Int, lh: Int, text_x: Int,
+                            sel_s: Pos, sel_e: Pos, has_sel: Bool) -> void {
+        mode := self.whitespace
+        if mode == "none" or mode == "" { return }
+        // (shown in the selection only: a line outside it has none to look for)
+        if mode == "selection" and (not has_sel or i < sel_s.line or i > sel_e.line) { return }
+        n := line.length()
+        if n == 0 { return }
+        last := n
+        while last > 0 and (line[last - 1] == " " or line[last - 1] == "\t") { last = last - 1 }
+        ink := ui.mix(self._color("gutter_text"), self._color("background"), 45)
+        cw := self._char_w()
+        d := _max(2, cw / 5)
+        left := self.x + self._gutter_w()
+        for c: Int in 0..n {
+            ch := line[c]
+            if ch != " " and ch != "\t" { continue }
+            show := true
+            if mode == "trailing" {
+                show = c >= last
+            } elif mode == "boundary" {
+                // (one space between two words: not shown)
+                show = not (ch == " " and c > 0 and c + 1 < n and line[c - 1] != " " and line[c - 1] != "\t" and
+                            line[c + 1] != " " and line[c + 1] != "\t")
+            } elif mode == "selection" {
+                at := Pos(i, c)
+                show = has_sel and not at.before(sel_s) and at.before(sel_e)
+            }
+            if not show { continue }
+            a := text_x + self._col_x(self._vcol(i, c)) - self.scroll_x
+            if a + cw < left { continue }
+            if a > self.x + self.width { break }
+            if ch == " " {
+                win.rect(a + (cw - d) / 2, y + lh / 2 - d / 2, d, d, ink)
+            } else {
+                b := text_x + self._col_x(self._vcol(i, c + 1)) - self.scroll_x
+                my := y + lh / 2
+                win.line(a + 2, my, b - 3, my, ink)
+                win.line(b - 3, my, b - 6, my - 3, ink)
+                win.line(b - 3, my, b - 6, my + 3, ink)
+            }
+        }
+    }
+
+    // The fold arrows' column (at the gutter's right, before the change bars).
+    define _fold_w(self) -> Int {
+        return self.folding ? self._char_w() + self._char_w() / 2 : 0
+    }
+
+    // The fold arrow of line `i` at row y: "▸" folded (always shown), "▾" (the mouse in the gutter).
+    define _draw_fold_arrow(self, win: window.Window, i: Int, y: Int, lh: Int, starts: Map) -> void {
+        folded := self.folded_at(i)
+        if not folded and not (self.hovered and self._mx < self.x + self._gutter_w() and starts.has(String(i))) { return }
+        cw := self._char_w()
+        cx := self.x + self._gutter_w() - self._fold_w() / 2 - 4
+        cy := y + lh / 2
+        k := _max(2, cw / 3)
+        ink := self._color(folded ? "gutter_current" : "gutter_text")
+        for d in [0, 1] {
+            o := Int(d)
+            if folded {
+                win.line(cx - k / 2 + o, cy - k, cx + k / 2 + o, cy, ink)
+                win.line(cx + k / 2 + o, cy, cx - k / 2 + o, cy + k, ink)
+            } else {
+                win.line(cx - k, cy - k / 2 + o, cx, cy + k / 2 + o, ink)
+                win.line(cx, cy + k / 2 + o, cx + k, cy - k / 2 + o, ink)
+            }
+        }
+    }
+
+    // The blocks' ranges (fold_ranges), worked out again only after an edit
+    // that may have changed them (not to be changed: shared).
+    define _blocks(self) -> List {
+        if self._ranges_key != self._blocks_gen or self._ranges_tab != self.tab_size {
+            self._ranges = self.fold_ranges()
+            self._ranges_key = self._blocks_gen
+            self._ranges_tab = self.tab_size
+        }
+        return self._ranges
+    }
+
+    ---
+    Sticky scroll: the first lines of the blocks the line under the pinned
+    ones is in, outermost first, at most 5 (comment runs and docstrings
+    left out). The pinned lines cover rows, so it settles in a few rounds.
+    ---
+    define sticky_lines(self) -> List {
+        if not self.sticky or self.buffer.line_count() == 0 { return [] }
+        mark := self.language != null ? self.language.line_comment() : ""
+        out := []
+        n := 0
+        for round: Int in 0..6 {
+            under := self._line_of_row(self.top + n)          // (the first line not under a pinned one)
+            got := []
+            for x in self._blocks() {
+                r: List = x
+                a: Int = r[0]
+                e: Int = r[1]
+                if a >= under { break }
+                if under > e + 1 { continue }                  // (a block that ended above it; its } line still counts)
+                t := self.buffer.line(a).trim()
+                if t == "---" or (mark != "" and t.startswith(mark)) { continue }
+                if got.length() < 5 { got.append(a) }
+            }
+            out = got
+            if got.length() == n { break }
+            n = got.length()
+        }
+        // (a header still in view below its pinned row isn't pinned)
+        kept := []
+        for x in out {
+            line := Int(x)
+            if self.row_of(line) <= self.top + kept.length() { kept.append(line) }
+        }
+        return kept
+    }
+
+    // The pinned lines over the top rows: their numbers, their text in its colours, a line under them.
+    define _draw_sticky(self, win: window.Window, t: ui.Theme) -> void {
+        self._sticky = self.sticky_lines()
+        if self._sticky.length() == 0 { return }
+        lh := self._line_h()
+        cw := self._char_w()
+        gw := self._gutter_w()
+        text_x := self.x + gw + 4
+        bg := self._color("background")
+        win.clip(self.x, self.y, self.width, self.height)
+        k := 0
+        for x in self._sticky {
+            i := Int(x)
+            y := self.y + k * lh
+            win.rect(self.x, y, self.width, lh, bg)
+            win.rect(self.x, y, gw, lh, self._color("gutter"))
+            if self.line_numbers {
+                num := String(i + 1)
+                self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, self._color("gutter_text"))
+            }
+            win.clip(self.x + gw, y, self.width - gw, lh)
+            line := self.buffer.line(i)
+            sx := self._wrapping() ? 0 : self.scroll_x
+            for tk in self.highlighter.tokens(self.buffer.lines, i) {
+                tok: syntax.Token = tk
+                piece := line.substring(tok.start, tok.end)
+                if piece.contains("\t") { piece = piece.replace("\t", " " * self.tab_size) }
+                px := text_x + self._col_x(self._tab_vcol(i, tok.start)) - sx
+                if px > self.x + self.width { break }
+                self._text(win, piece, px, y + 1, self._color(tok.kind))
+            }
+            win.clip(self.x, self.y, self.width, self.height)
+            k = k + 1
+        }
+        // (the edge under them, as VS Code's shadow)
+        edge := self.y + k * lh
+        win.rect(self.x, edge, self.width, 1, ui.mix(bg, window.black(), 45))
+        win.rect(self.x, edge + 1, self.width, 1, ui.mix(bg, window.black(), 20))
+        win.unclip()
+    }
+
+    // A small lightbulb in the gutter's fold column (quick fixes on this line).
+    define _draw_lightbulb(self, win: window.Window, y: Int, lh: Int) -> void {
+        cw := self._char_w()
+        cx := Double(self.x + self._gutter_w() - self._fold_w() / 2 - 4)
+        r := Double(_max(3, lh / 5))
+        top := Double(y) + Double(lh) / 2.0 - r * 0.6
+        ink := self._find_color("lightbulb", "#ffcc00")
+        win.smooth_circle(cx, top, r, ink)
+        win.rect(Int(cx - r * 0.45), Int(top + r * 0.6), Int(r * 0.9) + 1, Int(r * 0.9) + 1, ink)
+        win.rect(Int(cx - r * 0.45), Int(top + r * 1.7), Int(r * 0.9) + 1, 1, ui.mix(ink, self._color("gutter"), 40))
+    }
+
+    // A breakpoint's red dot (a faint one where the mouse could put one) and
+    // the paused line's yellow arrow, at the gutter's left edge.
+    define _draw_debug_marks(self, win: window.Window, i: Int, y: Int, lh: Int) -> void {
+        cw := self._char_w()
+        cx := Double(self.x) + Double(cw) * 0.9
+        cy := Double(y) + Double(lh) / 2.0
+        r := Double(_max(3, lh / 4))
+        has := self.breakpoints.count(i) > 0
+        if has {
+            win.smooth_circle(cx, cy, r, self._find_color("breakpoint", "#e51400"))
+        } elif self.on_breakpoint != null and self.hovered and self._mx < self.x + 2 * cw and
+              self._my >= y and self._my < y + lh {
+            win.smooth_circle(cx, cy, r, ui.mix(self._find_color("breakpoint", "#e51400"), self._color("gutter"), 55))
+        }
+        if i == self.stopped_line {
+            ink := self._find_color("debug_arrow", "#ffcc00")
+            h := Int(r) + 1
+            x0 := Int(cx) - h
+            for k: Int in 0..(2 * h + 1) {
+                dy := k - h
+                w := h - (dy < 0 ? -dy : dy)
+                win.rect(x0, Int(cy) + dy, w * 2 + 1, 1, ink)
+            }
+        }
+    }
+
+    // Line `i`'s inlay hints: each label where its column is, before the text it moved.
+    define _draw_hints(self, win: window.Window, i: Int, hints: List, text_x: Int, y: Int, lh: Int) -> void {
+        bg := ui.mix(self._color("background"), self._color("text"), 9)
+        ink := self._color("gutter_text")
+        for x in hints {
+            h: List = x
+            hc: Int = h[0]
+            label := String(h[1])
+            hx := text_x + self._col_x(self._vcol(i, hc, end=true)) - self.scroll_x
+            w := self._col_x(label.length())
+            win.round_rect(Double(hx), Double(y + 2), Double(w), Double(lh - 4), 3.0, bg)
+            self._text(win, label, hx, y + 1, ink)
+        }
+    }
+
+    // A line's links (line_actions) after its text (and its ⋯ if folded).
+    define _draw_line_actions(self, win: window.Window, i: Int, y: Int, lh: Int, labels: List) -> void {
+        cw := self._char_w()
+        x := self.screen_x(i, self.buffer.line(i).length()) + 3 * cw
+        if self.folded_at(i) { x = x + 3 * cw }
+        muted := ui.mix(self._color("gutter_text"), self._color("text"), 55)     // (readable on a coloured line too)
+        k := 0
+        for l in labels {
+            label := String(l)
+            if k > 0 {
+                self._text(win, "|", x, y, self._color("gutter_text"))
+                x = x + 2 * cw
+            }
+            w := self._col_x(label.length())
+            over := self._my >= y and self._my < y + lh and self._mx >= x and self._mx < x + w
+            ink := over ? self._color("text") : muted
+            self._text(win, label, x, y, ink)
+            if over { win.rect(x, y + lh - 2, w, 1, ink) }
+            self._action_boxes.append([x, x + w, y, i, label])
+            x = x + w + cw
+            k = k + 1
+        }
+    }
+
+    // The link (line_actions) at (px, py): [x0, x1, y, line, label], or null.
+    define _action_at(self, px: Int, py: Int) -> List {
+        lh := self._line_h()
+        for b0 in self._action_boxes {
+            b: List = b0
+            by: Int = b[2]
+            if px >= Int(b[0]) and px < Int(b[1]) and py >= by and py < by + lh { return b }
+        }
+        return null
+    }
+
+    // A folded line's "⋯" after its text (a click there unfolds): [x, w].
+    define _fold_dots(self, i: Int) -> List {
+        cw := self._char_w()
+        x := self.screen_x(i, self.buffer.line(i).length()) + cw / 2
+        return [x, cw * 2 + cw / 2]
+    }
+
+    define _draw_fold_dots(self, win: window.Window, i: Int, y: Int, lh: Int) -> void {
+        box := self._fold_dots(i)
+        x: Int = box[0]
+        w: Int = box[1]
+        win.rect(x, y + 2, w, lh - 4, self._find_color("fold_background", "#3a3d41"))
+        d := _max(2, self._char_w() / 4)
+        for j in [1, 2, 3] {
+            win.rect(x + w * Int(j) / 4 - d / 2, y + lh / 2 - d / 2, d, d, self._color("gutter_text"))
+        }
+    }
+}

@@ -1,0 +1,136 @@
+// editor: CodeEditor — the peek view (references, definitions shown inside the editor)
+
+use ui
+use window
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { _max, _min, _peek_rows }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- the peek (a change's old and new lines, under it) -----
+
+    ---
+    Show a peek under line `line` (VS Code's: a change's lines in the
+    gutter's quick diff): `title` and the `actions` (["Stage", "Revert",
+    "↑", "↓", "✕"]: `on_action(action)` when one's clicked) on its first
+    row, then `lines` ([text, kind] each — kind "deleted", "added" or ""),
+    a dozen shown (the wheel: the rest). Escape or an edit closes it.
+    ---
+    define show_peek(self, line: Int, title: String, lines: List, actions: List, on_action: Callable) -> void {
+        self.peek_line = line
+        self._peek = [title, lines, actions, on_action]
+        self._peek_scroll = 0
+        self._peek_box = []
+        // (its rows on screen: the line scrolled up if they'd be under the bottom)
+        lh := self._line_h()
+        rows := 1 + _min(lines.length(), _peek_rows())
+        shown := self._rows_visible()
+        r := self.row_of(line)
+        if r + 1 + rows > self.top + shown { self.top = _max(0, _min(r, r + 1 + rows - shown)) }
+        if r < self.top { self.top = r }
+    }
+
+    define close_peek(self) -> void {
+        self._peek = null
+        self.peek_line = -1
+        self._peek_box = []
+        self._peek_hits = []
+    }
+
+    define peek_shown(self) -> Bool {
+        return self._peek != null
+    }
+
+    --- Click action `action` of the peek (tests; the mouse's). ---
+    define peek_action(self, action: String) -> void {
+        if self._peek == null { return }
+        f: Callable = self._peek[3]
+        if f != null { f(action) }
+    }
+
+    // A key, click or wheel for the peek: true if it used it.
+    define _peek_event(self, e: window.Event) -> Bool {
+        k := e.kind
+        if k == "key_down" and e.key == "escape" {
+            self.close_peek()
+            return true
+        }
+        if self._peek_box.length() == 0 { return false }
+        bx: Int = self._peek_box[0]
+        by: Int = self._peek_box[1]
+        bw: Int = self._peek_box[2]
+        bh: Int = self._peek_box[3]
+        inside := fn(px, py) { return Int(px) >= bx and Int(px) < bx + bw and Int(py) >= by and Int(py) < by + bh }
+        if k == "wheel" and inside(self._mx, self._my) {
+            lines: List = self._peek[1]
+            self._peek_scroll = _max(0, _min(lines.length() - _peek_rows(), self._peek_scroll - e.dy * 3))
+            return true
+        }
+        if (k == "mouse_down" or k == "mouse_up") and inside(e.x, e.y) {
+            if k == "mouse_down" and e.y < by + self._line_h() + 2 {
+                for x in self._peek_hits {
+                    h: List = x
+                    if e.x >= Int(h[0]) and e.x < Int(h[1]) {
+                        self.peek_action(String(h[2]))
+                        return true
+                    }
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    define _draw_peek(self, win: window.Window, t: ui.Theme) -> void {
+        self._peek_box = []
+        self._peek_hits = []
+        if self._peek == null or self.peek_line >= self.buffer.line_count() { return }
+        title := String(self._peek[0])
+        lines: List = self._peek[1]
+        actions: List = self._peek[2]
+        lh := self._line_h()
+        cw := self._char_w()
+        gw := self._gutter_w()
+        y := self.screen_y(Pos(self.peek_line, 0)) + lh
+        n := _min(lines.length(), _peek_rows())
+        h := (1 + n) * lh + 6
+        x := self.x + gw
+        w := self.width - gw - 14
+        if w < 120 or y >= self.y + self.height or y + h <= self.y { return }
+        self._peek_box = [x, y, w, h]
+        accent := self._find_color("modified", "#0078d4")
+        win.clip(self.x, self.y, self.width, self.height)
+        win.rect(x, y, w, h, ui.mix(t.surface, t.background, 50))
+        win.rect(x, y, w, 2, accent)
+        win.rect(x, y + h - 2, w, 2, accent)
+        // the header: the title, the actions at the right
+        self._text(win, title, x + 8, y + 3, self._color("text"))
+        ax := x + w - 8
+        for i: Int in 0..actions.length() {
+            a := String(actions[actions.length() - 1 - i])
+            aw := (a.length() + 2) * cw
+            ax = ax - aw
+            self._text(win, a, ax + cw, y + 3, t.accent)
+            self._peek_hits.append([ax, ax + aw, a])
+        }
+        win.rect(x, y + lh + 3, w, 1, t.border)
+        del_bg := ui.mix(self._find_color("deleted", "#f85149"), self._color("background"), 22)
+        add_bg := ui.mix(self._find_color("added", "#2ea043"), self._color("background"), 22)
+        unit := " " * self.tab_size
+        win.clip(x, y + lh + 4, w, h - lh - 6)
+        for r: Int in 0..n {
+            k := self._peek_scroll + r
+            if k >= lines.length() { break }
+            row: List = lines[k]
+            kind := String(row[1])
+            ry := y + lh + 4 + r * lh
+            if kind == "deleted" { win.rect(x, ry, w, lh, del_bg) } elif kind == "added" { win.rect(x, ry, w, lh, add_bg) }
+            sign := kind == "deleted" ? "-" : (kind == "added" ? "+" : " ")
+            self._text(win, sign, x + 4, ry + 1, self._color("gutter_text"))
+            self._text(win, String(row[0]).replace("\t", unit), x + 4 + 2 * cw, ry + 1, self._color("text"))
+        }
+        win.unclip()
+    }
+}

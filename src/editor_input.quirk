@@ -1,0 +1,343 @@
+// editor: CodeEditor — the mouse and the keys
+
+use window
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .auto_close use { _auto_close_typed, _auto_close_backspace }
+from .buffer use { Pos }
+from .util use { _max, _is_word, _leading_ws }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // (handle's body: CodeEditor.handle calls it)
+    define _handle_event(self, e: window.Event) -> Bool {
+        k0 := e.kind
+        if k0 == "mouse_down" and self.on_press != null and self.contains(e.x, e.y) { self.on_press(self) }
+        if self._peek != null and self._peek_event(e) { return true }
+        if (k0 == "wheel" or k0 == "mouse_down" or k0 == "mouse_up") and self._comp_mouse(e) { return true }
+        if self._card_box.length() > 0 {
+            if k0 == "wheel" and self._in_card(self._mx, self._my) {
+                self._card_scroll = _max(0, self._card_scroll - e.dy * 3 * self._line_h())
+                return true
+            }
+            if (k0 == "mouse_down" or k0 == "mouse_up") and self._in_card(e.x, e.y) { return true }
+        }
+        if k0 == "key_down" or k0 == "mouse_down" or k0 == "wheel" or k0 == "text" { self.hide_hover() }
+        if self._finding() {
+            bar := self.find_bar
+            k := e.kind
+            if k == "mouse_down" or k == "mouse_move" or k == "mouse_up" or k == "wheel" {
+                if bar.contains(e.x, e.y) or bar.dragging() or (k == "mouse_up" and bar.active) {
+                    bar.mouse(e)
+                    if k != "mouse_up" or bar.contains(e.x, e.y) { return true }
+                }
+                if k == "mouse_down" { bar.active = false }       // a click in the text: the keys are the text's
+            } elif bar.active and (k == "key_down" or k == "key_up" or k == "text") {
+                ctrl := e.ctrl or e.meta
+                // Save and the find keys still work from the find bar.
+                if not (k == "key_down" and ctrl and (e.key == "s" or e.key == "f" or e.key == "h")) { return bar.key(e) }
+            }
+        }
+        if e.kind == "text" {
+            if e.text == "" { return false }
+            if self.extra.length() > 0 {
+                text := e.text
+                self._each(fn(i) { self.insert(text) })
+            } else {
+                if not _auto_close_typed(self, e.text) { self.insert(e.text) }
+                self._comp_typed(e.text)
+            }
+            return true
+        }
+        if e.kind == "key_down" or e.kind == "key_up" {
+            k := e.key
+            if k == "left_ctrl" or k == "right_ctrl" or k == "left_gui" or k == "right_gui" {
+                self._ctrl = e.kind == "key_down"
+                return false
+            }
+            self._ctrl = e.ctrl or e.meta
+            if e.kind == "key_up" { return false }
+            if (e.ctrl or e.meta) and k == "space" {
+                self.close_completions()
+                self.complete()
+                return true
+            }
+            if self.completing() and self._comp_key(e) { return true }
+            if k == "escape" and self._sig != null and not self._finding() {
+                self._sig = null
+                return true
+            }
+            used := self._keys(e)
+            if self._comp_asked != null and not (k.endswith("shift") or k.endswith("alt") or k == "caps_lock") {
+                if (k == "backspace" or k == "delete") and self._comp_items.length() > 0 {
+                    self._comp_filter()
+                    if self._comp_shown.length() == 0 { self.close_completions() }
+                } else {
+                    self.close_completions()
+                }
+            }
+            return used
+        }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self.on_ctrl_click != null and
+           (e.ctrl or e.meta or self._ctrl) and not e.alt and e.clicks <= 1 {
+            p := self.pos_at(e.x, e.y)
+            w := self.word_at(e.x, e.y)
+            if w != null {
+                self.extra = []
+                self.move_to(p)
+                self.on_ctrl_click(self, p)
+                return true
+            }
+        }
+        if e.kind == "mouse_down" { self._sig = null }
+        if self._sb_drag != "" and (e.kind == "mouse_move" or e.kind == "mouse_up") {
+            if e.kind == "mouse_move" { self._sb_move(e.x, e.y) } else { self._sb_drag = "" }
+            return true
+        }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._sb_press(e.x, e.y) { return true }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._mm_press(e.x, e.y) { return true }
+        if e.kind == "mouse_down" and e.button == 1 and self._sticky.length() > 0 and self.contains(e.x, e.y) and
+           e.y < self.y + self._sticky.length() * self._line_h() and e.x >= self.x + self._gutter_w() {
+            // A pinned line clicked: the cursor on it, it where it's drawn.
+            k := (e.y - self.y) / self._line_h()
+            line: Int = self._sticky[k]
+            self.top = _max(0, self.row_of(line) - k)
+            self.move_to(Pos(line, _leading_ws(self.buffer.line(line)).length()))
+            self.top = _max(0, self.row_of(line) - k)
+            return true
+        }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) and self._fold_click(e.x, e.y) { return true }
+        if e.kind == "mouse_down" and e.button == 1 and self.on_line_action != null and self.contains(e.x, e.y) {
+            act := self._action_at(e.x, e.y)
+            if act != null {
+                self.on_line_action(self, Int(act[3]), String(act[4]))
+                return true
+            }
+        }
+        if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
+            p := self.pos_at(e.x, e.y)
+            if e.alt and e.clicks <= 1 {
+                // Alt+click: one more cursor here (or the one here goes).
+                if not self.remove_cursor_at(p) { self.add_cursor(p) }
+                return true
+            }
+            self.extra = []
+            if e.clicks == 2 {
+                line := self.buffer.line(p.line)
+                self.select(Pos(p.line, self._word_left(line, p.col < line.length() and _is_word(line[p.col]) ? p.col + 1 : p.col)),
+                            Pos(p.line, self._word_right(line, p.col)))
+            } elif e.clicks >= 3 {
+                self.select(Pos(p.line, 0), p.line + 1 < self.buffer.line_count() ? Pos(p.line + 1, 0) : Pos(p.line, self.buffer.line(p.line).length()))
+            } else {
+                self.move_to(p, e.shift)
+                self._dragging = true
+            }
+            return true
+        }
+        if e.kind == "mouse_move" and self._dragging and e.left {
+            self.move_to(self.pos_at(e.x, e.y), true)
+            return true
+        }
+        if e.kind == "mouse_up" {
+            self._dragging = false
+            return false
+        }
+        if e.kind == "wheel" and self.contains(self.x + 1, self.y + 1) {
+            if e.shift or e.dx != 0 {
+                amount := e.dx != 0 ? e.dx : e.dy
+                self.scroll_x = self.scroll_x - amount * self._char_w() * 4
+                if self.scroll_x < 0 { self.scroll_x = 0 }
+                most := _max(0, self._col_x(self._widest_cols()) + 2 * self._char_w() - (self.width - self._gutter_w() - 4 - self._right_w()))
+                if self.scroll_x > most { self.scroll_x = most }
+            } else {
+                self.scroll_by(-e.dy * 3)
+            }
+            return true
+        }
+        return false
+    }
+
+    // A click on a fold arrow (the gutter's right) or a folded line's ⋯: folded / unfolded.
+    define _fold_click(self, px: Int, py: Int) -> Bool {
+        if self.on_change_click != null and self.line_changes.length() > 0 {
+            gwc := self._gutter_w()
+            if px >= self.x + gwc - 7 and px < self.x + gwc {
+                lc := self._line_of_row(self.top + (py - self.y) / self._line_h())
+                for x in self.line_changes {
+                    ch: List = x
+                    if Int(ch[0]) == lc {
+                        self.on_change_click(self, lc)
+                        return true
+                    }
+                }
+            }
+        }
+        if self.on_lightbulb != null and self.lightbulb_line >= 0 and not self.folding {
+            gw0 := self._gutter_w()
+            line0 := self._line_of_row(self.top + (py - self.y) / self._line_h())
+            if line0 == self.lightbulb_line and px >= self.x + gw0 - 2 * self._char_w() and px < self.x + gw0 {
+                self.on_lightbulb(self, line0)
+                return true
+            }
+        }
+        if self.on_breakpoint != null and px < self.x + 2 * self._char_w() {
+            line := self._line_of_row(self.top + (py - self.y) / self._line_h())
+            if line >= 0 and line < self.buffer.line_count() {
+                self.on_breakpoint(self, line)
+                return true
+            }
+        }
+        if not self.folding { return false }
+        line := self._line_of_row(self.top + (py - self.y) / self._line_h())
+        if line < 0 or line >= self.buffer.line_count() { return false }
+        gw := self._gutter_w()
+        if px >= self.x + gw - self._fold_w() - 6 and px < self.x + gw {
+            if line == self.lightbulb_line and self.on_lightbulb != null {
+                self.on_lightbulb(self, line)                   // (the lightbulb: its fixes, not the fold)
+                return true
+            }
+            return self.toggle_fold(line)
+        }
+        if self.folded_at(line) {
+            box := self._fold_dots(line)
+            if px >= Int(box[0]) and px < Int(box[0]) + Int(box[1]) {
+                self.toggle_fold(line)
+                return true
+            }
+        }
+        return false
+    }
+
+    // The keys: the multiple-cursor ones, then each cursor (or the main one).
+    define _keys(self, e: window.Event) -> Bool {
+        k := e.key
+        ctrl := e.ctrl or e.meta
+        if ctrl and not e.alt and k == "d" and not e.shift {
+            self.select_next_occurrence()
+            return true
+        }
+        if ctrl and e.shift and not e.alt and k == "l" {
+            self.select_all_occurrences()
+            return true
+        }
+        if ctrl and e.alt and (k == "up" or k == "down") {
+            self.add_cursor_vertical(k == "up" ? -1 : 1)
+            return true
+        }
+        if self.extra.length() > 0 {
+            if k == "escape" {
+                self.extra = []
+                return true
+            }
+            if ctrl and not e.alt and not e.shift and k == "c" {
+                self._copy_all()
+                return true
+            }
+            if ctrl and not e.alt and not e.shift and k == "x" {
+                self._copy_all()
+                self._each(fn(i) { self.delete_selection() })
+                return true
+            }
+            if ctrl and not e.alt and not e.shift and k == "v" {
+                self._paste_all()
+                return true
+            }
+            if self._multi_key(e) {
+                self._each(fn(i) { self._key(e) })
+                return true
+            }
+            self.extra = []                              // (another key: the main cursor's alone)
+        }
+        return self._key(e)
+    }
+
+    define _key(self, e: window.Event) -> Bool {
+        k := e.key
+        ctrl := e.ctrl or e.meta
+        ext := e.shift
+        if ctrl and not e.alt {
+            if k == "z" and not e.shift { self.undo(); return true }
+            if k == "y" or (k == "z" and e.shift) { self.redo(); return true }
+            if k == "a" { self.select_all(); return true }
+            if k == "c" { self.copy(); return true }
+            if k == "x" { self.cut(); return true }
+            if k == "v" and not e.shift { self.paste(); return true }      // (Ctrl+Shift+V: the app's — an IDE's preview)
+            if k == "s" {
+                if self.on_save != null { self.on_save(self) } else { self.save() }
+                return true
+            }
+            if k == "/" or k == "slash" { self.toggle_comment(); return true }
+            if k == "return" or k == "enter" or k == "kp_enter" {
+                self.insert_line(e.shift ? -1 : 1)
+                return true
+            }
+            if k == "f" and not e.shift { self.open_find(false); return true }
+            if k == "h" and not e.shift { self.open_find(true); return true }
+            if k == "k" and e.shift {
+                self.delete_lines()
+                return true
+            }
+            if k == "home" { self.move_to(Pos(0, 0), ext); return true }
+            if k == "end" { self.move_to(self.buffer.end(), ext); return true }
+            if k == "left" { self.move_to(self._left(true), ext); return true }
+            if k == "right" { self.move_to(self._right(true), ext); return true }
+            if k == "backspace" { self._backspace(true); return true }
+            if k == "delete" { self._delete_forward(true); return true }
+            if k == "up" { self.scroll_by(-1); return true }
+            if k == "down" { self.scroll_by(1); return true }
+            return false
+        }
+        if e.alt and e.shift and (k == "up" or k == "down") {
+            self.copy_lines(k == "up" ? -1 : 1)
+            return true
+        }
+        if e.alt and e.shift and (k == "right" or k == "left") {
+            if k == "right" { self.expand_selection() } else { self.shrink_selection() }
+            return true
+        }
+        if e.alt and (k == "up" or k == "down") {
+            self.move_lines(k == "up" ? -1 : 1)
+            return true
+        }
+        if k == "left" {
+            if self.has_selection() and not ext { self.move_to(self.selection_start()) } else { self.move_to(self._left(false), ext) }
+            return true
+        }
+        if k == "right" {
+            if self.has_selection() and not ext { self.move_to(self.selection_end()) } else { self.move_to(self._right(false), ext) }
+            return true
+        }
+        if k == "up" { self._vertical(-1, ext); return true }
+        if k == "down" { self._vertical(1, ext); return true }
+        if k == "pageup" or k == "page_up" { self._vertical(-self._rows_visible(), ext); return true }
+        if k == "pagedown" or k == "page_down" { self._vertical(self._rows_visible(), ext); return true }
+        if k == "home" { self._home(ext); return true }
+        if k == "end" { self._end(ext); return true }
+        if k == "backspace" {
+            if not _auto_close_backspace(self) { self._backspace(false) }
+            return true
+        }
+        if k == "delete" { self._delete_forward(false); return true }
+        if k == "return" or k == "enter" or k == "kp_enter" { self._newline(); return true }
+        if k == "tab" and self.snippet.length() > 0 {
+            self.next_stop(e.shift ? -1 : 1)
+            return true
+        }
+        if k == "tab" { self._indent(e.shift); return true }
+        if k == "f3" {
+            if self.search_text == "" and self.find_bar != null and self.find_bar.find_input.text != "" { self.find_bar._search() }
+            self.find_next(e.shift)
+            return true
+        }
+        if k == "escape" and self._finding() {
+            self.close_find()
+            return true
+        }
+        if k == "escape" and self.snippet.length() > 0 {
+            self.end_snippet()
+            return true
+        }
+        if k == "escape" and self.has_selection() { self.move_to(self.cursor); return true }
+        return false
+    }
+}

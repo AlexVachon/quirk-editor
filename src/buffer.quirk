@@ -1,0 +1,364 @@
+// editor: positions (Pos) and the text itself (TextBuffer): lines, edits, undo
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+
+// ===== positions =====
+
+--- A place in the text: `line` (0 = the first), `col` (characters into it). ---
+struct Pos {
+    line: Int
+    col: Int
+
+    define __init(self, line: Int, col: Int) -> void {
+        self.line = line
+        self.col = col
+    }
+
+    define before(self, other: Pos) -> Bool {
+        return self.line < other.line or (self.line == other.line and self.col < other.col)
+    }
+
+    define same(self, other: Pos) -> Bool {
+        return self.line == other.line and self.col == other.col
+    }
+
+    define copy(self) -> Pos {
+        return Pos(self.line, self.col)
+    }
+
+    define __str(self) -> String {
+        return String(self.line + 1) + ":" + String(self.col + 1)
+    }
+}
+
+define _min_pos(a: Pos, b: Pos) -> Pos {
+    return a.before(b) ? a : b
+}
+
+define _max_pos(a: Pos, b: Pos) -> Pos {
+    return a.before(b) ? b : a
+}
+
+// ===== the text =====
+
+// One change, as undo needs it: "insert" `text` at `at`, or "delete" of
+// `text` that was at `at`; where the cursor was before and after.
+struct _Edit {
+    kind: String
+    at: Pos
+    text: String
+    before: Pos
+    after: Pos
+
+    define __init(self, kind: String, at: Pos, text: String, before: Pos, after: Pos) -> void {
+        self.kind = kind
+        self.at = at
+        self.text = text
+        self.before = before
+        self.after = after
+    }
+}
+
+---
+The text, as a List of lines (without their "\n"), with undo and redo.
+Edits change only the lines they touch. `version` goes up on every
+change (and back down on undo: an editor compares it with the version it
+saved). `dirty_from` is the first line changed since `take_dirty()` —
+what a highlighter must redo.
+---
+struct TextBuffer {
+    lines: List
+    version: Int
+    dirty_from: Int
+    _undo: List          // groups (Lists of _Edit), the last done last
+    _redo: List
+    _open: Bool          // the last group still takes edits (typing)
+    _next_version: Int
+    _batch: Bool         // begin_batch .. end_batch: every edit in one group
+    _batch_group: List
+    _log: List           // (non-null) every edit made is appended here too
+    _edits: Int          // the edits since take_edit()
+    _edit: List          // the first of them: [line, col, inserted, removed] (null: across lines)
+    read_only: Bool      // edits (typing, paste, undo...) do nothing; set_text still replaces it
+
+    define __init(self, text: String = "") -> void {
+        self.read_only = false
+        self.lines = []
+        self.version = 0
+        self._next_version = 1
+        self._batch = false
+        self._batch_group = null
+        self._log = null
+        self._edits = 0
+        self._edit = null
+        self.set_text(text)
+    }
+
+    --- Replace everything (undo history forgotten). "\r\n" line ends read as "\n". ---
+    define set_text(self, text: String) -> void {
+        self.lines = text.replace("\r\n", "\n").split("\n")
+        if self.lines.length() == 0 { self.lines = [""] }
+        self._undo = []
+        self._redo = []
+        self._open = false
+        self.dirty_from = 0
+        self._edits = 2                                   // (all of it new: not one edit)
+        self._edit = null
+        self.version = 0
+        self._next_version = 1
+    }
+
+    define text(self) -> String {
+        return "\n".join(self.lines)
+    }
+
+    define line(self, i: Int) -> String {
+        if i < 0 or i >= self.lines.length() { return "" }
+        s: String = self.lines[i]
+        return s
+    }
+
+    define line_count(self) -> Int {
+        return self.lines.length()
+    }
+
+    --- `p` moved inside the text (a line that exists, a column on it). ---
+    define clamp(self, p: Pos) -> Pos {
+        line := p.line < 0 ? 0 : (p.line >= self.lines.length() ? self.lines.length() - 1 : p.line)
+        len := self.line(line).length()
+        col := p.col < 0 ? 0 : (p.col > len ? len : p.col)
+        return Pos(line, col)
+    }
+
+    --- The text from `a` to `b` (either order). ---
+    define get(self, a: Pos, b: Pos) -> String {
+        s := _min_pos(a, b)
+        e := _max_pos(a, b)
+        if s.line == e.line { return self.line(s.line).substring(s.col, e.col) }
+        parts := [self.line(s.line).substring(s.col, self.line(s.line).length())]
+        i := s.line + 1
+        while i < e.line {
+            parts.append(self.line(i))
+            i = i + 1
+        }
+        parts.append(self.line(e.line).substring(0, e.col))
+        return "\n".join(parts)
+    }
+
+    --- The end of the text. ---
+    define end(self) -> Pos {
+        last := self.lines.length() - 1
+        return Pos(last, self.line(last).length())
+    }
+
+    ---
+    Put `text` at `at`; returns where it ends. `cursor`: where the cursor
+    was (undo puts it back). `group=true` lets typing join the last undo
+    step.
+    ---
+    define insert(self, at: Pos, text: String, cursor: Pos = null, group: Bool = false) -> Pos {
+        p := self.clamp(at)
+        if self.read_only { return p }
+        end := self._raw_insert(p, text)
+        self._record(_Edit("insert", p, text, cursor != null ? cursor : p, end), group)
+        return end
+    }
+
+    --- Take out the text from `a` to `b`; returns it. ---
+    define delete(self, a: Pos, b: Pos, cursor: Pos = null, group: Bool = false) -> String {
+        s := self.clamp(_min_pos(a, b))
+        e := self.clamp(_max_pos(a, b))
+        if s.same(e) or self.read_only { return "" }
+        gone := self.get(s, e)
+        self._raw_delete(s, e)
+        self._record(_Edit("delete", s, gone, cursor != null ? cursor : e, s), group)
+        return gone
+    }
+
+    --- End the current undo step: the next edit starts a new one. ---
+    define seal(self) -> void {
+        if not self._batch { self._open = false }
+    }
+
+    ---
+    Until `end_batch()`, every edit joins one undo step (an edit at each of
+    several cursors is one keystroke: one step to take back).
+    ---
+    define begin_batch(self) -> void {
+        self._open = false
+        self._batch = true
+        self._batch_group = null
+    }
+
+    define end_batch(self) -> void {
+        self._batch = false
+        self._batch_group = null
+        self._open = false
+    }
+
+    --- Where `p` is after edit `ed` (text put in or taken out before it moves it). ---
+    define map_pos(self, p: Pos, ed: _Edit) -> Pos {
+        if ed.kind == "insert" {
+            if p.before(ed.at) { return p }
+            end := self._end_of(ed.at, ed.text)
+            if p.line == ed.at.line { return Pos(end.line, end.col + (p.col - ed.at.col)) }
+            return Pos(p.line + (end.line - ed.at.line), p.col)
+        }
+        s := ed.at
+        e := self._end_of(ed.at, ed.text)
+        if p.before(s) { return p }
+        if p.before(e) { return s.copy() }
+        if p.line == e.line { return Pos(s.line, s.col + (p.col - e.col)) }
+        return Pos(p.line - (e.line - s.line), p.col)
+    }
+
+    define can_undo(self) -> Bool {
+        return self._undo.length() > 0
+    }
+
+    define can_redo(self) -> Bool {
+        return self._redo.length() > 0
+    }
+
+    --- Take back the last step; returns where the cursor goes (null: nothing to undo). ---
+    define undo(self) -> Pos {
+        if self._undo.length() == 0 or self.read_only { return null }
+        group: List = self._undo.pop()
+        self._open = false
+        i := group.length() - 1
+        cursor: Pos = null
+        while i >= 0 {
+            ed: _Edit = group[i]
+            if ed.kind == "insert" {
+                self._raw_delete(ed.at, self._end_of(ed.at, ed.text))
+            } else {
+                self._raw_insert(ed.at, ed.text)
+            }
+            cursor = ed.before
+            i = i - 1
+        }
+        self._redo.append(group)
+        self.version = self.version - 1
+        return cursor
+    }
+
+    --- Do again what `undo` took back; returns where the cursor goes. ---
+    define redo(self) -> Pos {
+        if self._redo.length() == 0 or self.read_only { return null }
+        group: List = self._redo.pop()
+        cursor: Pos = null
+        for g in group {
+            ed: _Edit = g
+            if ed.kind == "insert" {
+                self._raw_insert(ed.at, ed.text)
+            } else {
+                self._raw_delete(ed.at, self._end_of(ed.at, ed.text))
+            }
+            cursor = ed.after
+        }
+        self._undo.append(group)
+        self._open = false
+        self.version = self.version + 1
+        return cursor
+    }
+
+    --- The first line changed since the last call (-1: none); a highlighter redoes from there. ---
+    define take_dirty(self) -> Int {
+        d := self.dirty_from
+        self.dirty_from = -1
+        return d
+    }
+
+    define _record(self, ed: _Edit, group: Bool) -> void {
+        if self._log != null { self._log.append(ed) }
+        if self._batch {
+            self._redo = []
+            if self._batch_group == null {
+                self._batch_group = [ed]
+                self._undo.append(self._batch_group)
+                self.version = self._next_version
+                self._next_version = self._next_version + 1
+            } else {
+                self._batch_group.append(ed)
+            }
+            return
+        }
+        self._redo = []
+        if group and self._open and self._undo.length() > 0 {
+            last: List = self._undo[self._undo.length() - 1]
+            last.append(ed)
+            return
+        }
+        self._undo.append([ed])
+        self._open = group
+        self.version = self._next_version
+        self._next_version = self._next_version + 1
+    }
+
+    define _touch(self, line: Int) -> void {
+        if self.dirty_from < 0 or line < self.dirty_from { self.dirty_from = line }
+    }
+
+    ---
+    The one edit made since the last call, if it was one and within a line:
+    [line, col, inserted, removed] (one of the two ""); null if none, or
+    more than one, or one across lines. (An editor keeps what depends on
+    the lines' shapes — its blocks — when a line kept its shape.)
+    ---
+    define take_edit(self) -> List {
+        e := self._edits == 1 ? self._edit : null
+        self._edits = 0
+        self._edit = null
+        return e
+    }
+
+    define _note(self, e: List) -> void {
+        if self._edits == 0 { self._edit = e }
+        self._edits = self._edits + 1
+    }
+
+    // Where `text` put at `at` ends.
+    define _end_of(self, at: Pos, text: String) -> Pos {
+        parts := text.split("\n")
+        if parts.length() == 1 { return Pos(at.line, at.col + text.length()) }
+        last: String = parts[parts.length() - 1]
+        return Pos(at.line + parts.length() - 1, last.length())
+    }
+
+    define _raw_insert(self, at: Pos, text: String) -> Pos {
+        self._touch(at.line)
+        line := self.line(at.line)
+        head := line.substring(0, at.col)
+        tail := line.substring(at.col, line.length())
+        parts := text.split("\n")
+        self._note(parts.length() == 1 ? [at.line, at.col, text, ""] : null)
+        if parts.length() == 1 {
+            self.lines[at.line] = head + text + tail
+            return Pos(at.line, at.col + text.length())
+        }
+        first: String = parts[0]
+        self.lines[at.line] = head + first
+        i := 1
+        while i < parts.length() - 1 {
+            self.lines.insert(at.line + i, parts[i])
+            i = i + 1
+        }
+        last: String = parts[parts.length() - 1]
+        self.lines.insert(at.line + parts.length() - 1, last + tail)
+        return Pos(at.line + parts.length() - 1, last.length())
+    }
+
+    define _raw_delete(self, s: Pos, e: Pos) -> void {
+        self._touch(s.line)
+        head := self.line(s.line).substring(0, s.col)
+        tail := self.line(e.line).substring(e.col, self.line(e.line).length())
+        self._note(s.line == e.line ? [s.line, s.col, "", self.line(s.line).substring(s.col, e.col)] : null)
+        i := e.line
+        while i > s.line {
+            self.lines.remove_at(i)
+            i = i - 1
+        }
+        self.lines[s.line] = head + tail
+    }
+}

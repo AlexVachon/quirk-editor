@@ -1,0 +1,136 @@
+// editor: CodeEditor — snippets: inserting one, Tab through its places
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+from .buffer use { Pos, _Edit }
+from .snippet_parse use { parse_snippet, _shift_offset, _offset_pos }
+from .util use { _max, _leading_ws, _last_of }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- snippets -----
+
+    ---
+    Insert snippet `body` (VS Code's syntax: `$1`, `${1:text}`,
+    `${1|one,two|}`, `$0`, `$TM_FILENAME`, `$TM_SELECTED_TEXT`; `\$` a
+    dollar) in place of the text from `from` (the prefix typed) to the
+    cursor — `from` null: in place of the selection;
+    its later lines indented like the cursor's line, a tab as `tab_size`
+    spaces; then its first place selected — Tab the next one, Shift+Tab
+    the one before, Escape (or the last, $0) done.
+    ---
+    define insert_snippet(self, body: String, from: Pos = null) -> void {
+        start := from != null ? from : self.selection_start()
+        stop := from != null ? self.cursor.copy() : self.selection_end()
+        lead := _leading_ws(self.buffer.line(start.line))
+        parsed := parse_snippet(body, self._snippet_vars())
+        text := String(parsed[0])
+        stops: List = parsed[1]
+        // (its later lines: the line's indentation; tabs as the indent unit)
+        unit := " " * self.tab_size
+        lines := text.split("\n")
+        out := []
+        for i: Int in 0..lines.length() {
+            l := String(lines[i]).replace("\t", unit)
+            out.append(i == 0 ? l : lead + l)
+        }
+        text = "\n".join(out)
+        self.extra = []
+        self.buffer.seal()
+        self.select(start, stop)
+        self.delete_selection()
+        at := self.cursor.copy()
+        self.insert(text)
+        self.buffer.seal()
+        // The stops' places in the text inserted (an offset → a Pos; the indentation added counted).
+        placed := []
+        for x in stops {
+            st: List = x
+            placed.append([Int(st[0]), _offset_pos(text, at, _shift_offset(String(parsed[0]), Int(st[1]), lead.length(), self.tab_size)),
+                           _offset_pos(text, at, _shift_offset(String(parsed[0]), Int(st[2]), lead.length(), self.tab_size))])
+        }
+        placed.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            xi: Int = x[0]
+            yi: Int = y[0]
+            if xi == 0 { xi = 100000 }                      // ($0: the last)
+            if yi == 0 { yi = 100000 }
+            return xi - yi
+        })
+        if placed.length() == 0 { return }
+        self.snippet = placed
+        self.buffer._log = []
+        self._snip_at = -1
+        self.next_stop(1)
+    }
+
+    --- Tab: the snippet's next place selected (`by` -1: the one before); past the last, or at $0: done. ---
+    define next_stop(self, by: Int) -> void {
+        if self.snippet.length() == 0 { return }
+        k := self._snip_at + by
+        if k < 0 { k = 0 }
+        if k >= self.snippet.length() {
+            self.end_snippet()
+            return
+        }
+        self._snip_at = k
+        st: List = self.snippet[k]
+        a: Pos = st[1]
+        b: Pos = st[2]
+        self.select(self.buffer.clamp(a), self.buffer.clamp(b))
+        if Int(st[0]) == 0 { self.end_snippet() }          // ($0: where the cursor ends up, nothing more to fill)
+    }
+
+    --- Leave the snippet (its places forgotten; the text stays). ---
+    define end_snippet(self) -> void {
+        self.snippet = []
+        self._snip_at = -1
+        self.buffer._log = null
+    }
+
+    // After an edit: the stops moved with the text (the one being typed in keeps its start).
+    define _snippet_edited(self) -> void {
+        if self.snippet.length() == 0 { return }
+        log: List = self.buffer._log
+        if log == null {
+            self.buffer._log = []
+            return
+        }
+        for x in log {
+            e: _Edit = x
+            for i: Int in 0..self.snippet.length() {
+                st: List = self.snippet[i]
+                a: Pos = st[1]
+                b: Pos = st[2]
+                keep := i == self._snip_at and e.kind == "insert" and e.at.same(a)
+                st[1] = keep ? a : self.buffer.map_pos(a, e)
+                st[2] = self.buffer.map_pos(b, e)
+            }
+        }
+        self.buffer._log = []
+        // (the cursor gone out of the snippet's lines: done)
+        first: List = self.snippet[0]
+        last: List = self.snippet[self.snippet.length() - 1]
+        lo: Pos = first[1]
+        hi: Pos = last[2]
+        for x in self.snippet {
+            st: List = x
+            p: Pos = st[1]
+            q: Pos = st[2]
+            if p.before(lo) { lo = p }
+            if hi.before(q) { hi = q }
+        }
+        if self.cursor.line < lo.line or self.cursor.line > hi.line { self.end_snippet() }
+    }
+
+    // The variables a snippet can use: its file's name.
+    define _snippet_vars(self) -> Map {
+        name := self.path
+        k := _max(_last_of(name, "/"), _last_of(name, "\\"))
+        base := k >= 0 ? name.substring(k + 1, name.length()) : name
+        dot := _last_of(base, ".")
+        return {"TM_FILENAME": base, "TM_FILENAME_BASE": dot > 0 ? base.substring(0, dot) : base, "TM_SELECTED_TEXT": self.selected_text()}
+    }
+}

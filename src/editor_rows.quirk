@@ -1,0 +1,299 @@
+// editor: CodeEditor — what's drawn beside the text (marks, spacers, hints, line actions, colours) and the rows: wrapping, where a line or a point is
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { Mark, _by_line, _pieces, _wrap_indent }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- marks -----
+
+    --- Show these `Mark`s (replacing those shown): the compiler's errors, a linter's warnings. ---
+    define set_marks(self, marks: List) -> void {
+        sorted := []
+        for m in marks { sorted.append(m) }
+        sorted.sort(fn(a, b) {
+            x: Mark = a
+            y: Mark = b
+            if x.line != y.line { return x.line - y.line }
+            return x.col - y.col
+        })
+        self.marks = sorted
+        self._line_count = self.buffer.line_count()
+    }
+
+    ---
+    Blank rows drawn above lines, not part of the text (a side-by-side
+    diff's padding, so the lines that match stay level): `spacers` [line,
+    rows] lists; a line past the last (line_count()) puts rows below the
+    text. They move with the text as it's edited. `top` counts these rows
+    too: with spacers it's a row, not a line (row_of / line_at_row).
+    ---
+    define set_spacers(self, spacers: List) -> void {
+        self.spacers = _by_line(spacers)
+        self._rows_gen = self._rows_gen + 1
+        self._line_count = self.buffer.line_count()
+        most := self.row_count() - 1
+        if self.top > most { self.top = most > 0 ? most : 0 }
+    }
+
+    ---
+    Links after lines' text: `actions` [line, [labels]] lists — each label
+    drawn after the line, " | " between them, in the gutter's colour (the
+    one under the mouse in the text's, underlined); a click on one calls
+    `on_line_action(editor, line, label)`. They move with the text as it's
+    edited (the owner sets them again when it knows better).
+    ---
+    ---
+    Inlay hints: `hints` [line, col, label] lists — `label` shown at (line,
+    col) in the gutter's colour on a faint box, the text after it moved
+    right (a type the compiler inferred: `total: Int := ...`). The cursor
+    at `col` stands before it; a click on it puts the cursor there. They
+    move with the text as it's edited; a line typed into loses its own
+    (the owner sets them again once it knows).
+    ---
+    define set_inlay_hints(self, hints: List) -> void {
+        self.inlay_hints = _by_line(hints)
+        self._index_hints()
+    }
+
+    define _index_hints(self) -> void {
+        at := {}
+        for x in self.inlay_hints {
+            h: List = x
+            k := String(h[0])
+            if not at.has(k) { at[k] = [] }
+            list: List = at[k]
+            list.append([Int(h[1]), String(h[2])])
+        }
+        self._hints_at = at
+    }
+
+    define set_line_actions(self, actions: List) -> void {
+        self.line_actions = _by_line(actions)
+        self._action_boxes = []
+    }
+
+    --- Lines' backgrounds: [line, colour] lists (a diff's added and removed lines). ---
+    define set_line_colors(self, colors: List) -> void {
+        self.line_colors = _by_line(colors)
+    }
+
+    --- Ranges painted behind the text: [line, start col, end col, colour] lists (a diff's changed words). ---
+    define set_highlights(self, ranges: List) -> void {
+        self.highlights = _by_line(ranges)
+    }
+
+    --- The rows of the view: the lines (but the folded ones; wrapping: each its pieces) and the spacer rows. ---
+    define row_count(self) -> Int {
+        if self._wrapping() {
+            self._layout()
+            return self._wrows.length()
+        }
+        n := self.buffer.line_count()
+        for x in self._hidden {
+            h: List = x
+            n = n - (Int(h[1]) - Int(h[0]) + 1)
+        }
+        for x in self.spacers {
+            sp: List = x
+            n = n + Int(sp[1])
+        }
+        return n
+    }
+
+    --- The row line `line` is drawn on (its spacers above it: before; a folded line: its fold's first line's). ---
+    define row_of(self, line: Int) -> Int {
+        if self._wrapping() {
+            self._layout()
+            n := self.buffer.line_count()
+            if line >= n { return self._wrows.length() + (line - n) }
+            if line < 0 { return 0 }
+            first: Int = self._wfirst[line]
+            return first
+        }
+        shown := self.shown_line(line)
+        row := self._visible_index(shown)
+        line = shown
+        for x in self.spacers {
+            sp: List = x
+            if Int(sp[0]) > line { break }
+            row = row + Int(sp[1])
+        }
+        return row
+    }
+
+    ---
+    What row `row` shows: [line, spacer] — a line, or (spacer true) one of
+    the blank rows above that line. Past the end: a line >= line_count().
+    ---
+    define line_at_row(self, row: Int) -> List {
+        if self._wrapping() {
+            self._layout()
+            if row < 0 { row = 0 }
+            if row >= self._wrows.length() { return [self.buffer.line_count() + row - self._wrows.length(), false] }
+            e: List = self._wrows[row]
+            return [Int(e[0]), false]
+        }
+        above := 0
+        for x in self.spacers {
+            sp: List = x
+            l: Int = sp[0]
+            n: Int = sp[1]
+            first := self._visible_index(l) + above  // (its first spacer row)
+            if row < first { return [self._line_of_visible(row - above), false] }
+            if row < first + n { return [l, true] }
+            above = above + n
+        }
+        return [self._line_of_visible(row - above), false]
+    }
+
+    // ----- word wrap -----
+
+    --- Lines wrap now: `wrap` set, a width to wrap at, no spacers (a diff's sides line up row by row). ---
+    define _wrapping(self) -> Bool {
+        return self.wrap and self.width > 0 and self.spacers.length() == 0
+    }
+
+    // The columns a row holds (wrapping): the text's width, a cell kept for the cursor.
+    define _wrap_cols(self) -> Int {
+        w := self.width - self._gutter_w() - 8 - self._char_w() - self._right_w()
+        cols := Int(Double(w) / self._char_wf())
+        return cols < 10 ? 10 : cols
+    }
+
+    // The rows again if the text, the width or the folds changed since.
+    define _layout(self) -> void {
+        cols := self._wrap_cols()
+        key := String(self.buffer.version) + "|" + String(cols) + "|" + String(self.tab_size) + "|" + String(self._rows_gen) + "|" +
+               String(self.buffer.line_count())
+        if key == self._wkey { return }
+        shape := String(cols) + "|" + String(self.tab_size)
+        if not self._wcache.has("|" + shape) { self._wcache = {"|" + shape: []} }          // (another width: split anew)
+        self._wkey = key
+        rows := []
+        first := []
+        n := self.buffer.line_count()
+        for i: Int in 0..n {
+            if self._hidden.length() > 0 and self.hidden(i) {
+                h: Int = first[self.shown_line(i)]
+                first.append(h)
+                continue
+            }
+            text := self.buffer.line(i)
+            segs: List = null
+            if self._wcache.has(text) {
+                segs = self._wcache[text]
+            } else {
+                segs = _pieces(text, cols, self.tab_size)
+                self._wcache[text] = segs
+            }
+            first.append(rows.length())
+            k := 0
+            for x in segs {
+                sg: List = x
+                rows.append([i, Int(sg[0]), Int(sg[1]), k == 0, k == segs.length() - 1])
+                k = k + 1
+            }
+        }
+        self._wrows = rows
+        self._wfirst = first
+    }
+
+    --- The row position `p` is drawn on (wrapping: the piece of its line it's in). ---
+    define row_of_pos(self, p: Pos) -> Int {
+        if not self._wrapping() { return self.row_of(p.line) }
+        r := self.row_of(p.line)
+        if p.line >= self.buffer.line_count() or self.hidden(p.line) { return r }
+        while r < self._wrows.length() {
+            e: List = self._wrows[r]
+            if Int(e[0]) != p.line or Bool(e[4]) or p.col < Int(e[2]) { return r }
+            r = r + 1
+        }
+        return r
+    }
+
+    // Wrapping: the row's [line, start col, end col, first, last] (null: past the rows, or not wrapping).
+    define _row_piece(self, row: Int) -> List {
+        if not self._wrapping() { return null }
+        self._layout()
+        if row < 0 or row >= self._wrows.length() { return null }
+        e: List = self._wrows[row]
+        return e
+    }
+
+    // The pixels a row of `line` is indented by: none for its first, its
+    // line's indentation for the rest (wrapping).
+    define _piece_indent(self, line: Int, first: Bool) -> Int {
+        if first or not self._wrapping() { return 0 }
+        return self._col_x(_wrap_indent(self.buffer.line(line), self._wrap_cols(), self.tab_size))
+    }
+
+    // Where the piece of line `line` holding `col` starts (0: not wrapping).
+    define _piece_start(self, line: Int, col: Int) -> Int {
+        if not self._wrapping() or line >= self.buffer.line_count() { return 0 }
+        e := self._row_piece(self.row_of_pos(Pos(line, col)))
+        return e != null ? Int(e[1]) : 0
+    }
+
+    --- The x on screen of (line, col) (scrolled; wrapping: from its piece's start). ---
+    define screen_x(self, line: Int, col: Int, end: Bool = false) -> Int {
+        text_x := self.x + self._gutter_w() + 4
+        if not self._wrapping() or line >= self.buffer.line_count() { return text_x + self._col_x(self._vcol(line, col, end=end)) - self.scroll_x }
+        e := self._row_piece(self.row_of_pos(Pos(line, col)))
+        a := e != null ? Int(e[1]) : 0
+        first := e == null or Bool(e[3])
+        return text_x + self._piece_indent(line, first) + self._col_x(self._vcol(line, col, end=end)) - self._col_x(self._vcol(line, a))
+    }
+
+    --- The y on screen of the top of position `p`'s row. ---
+    define screen_y(self, p: Pos) -> Int {
+        return self.y + (self.row_of_pos(p) - self.top) * self._line_h()
+    }
+
+    // The point (px, py) in the text: [line, col, spacer row] (col: the
+    // nearest boundary when `round`, else the character under it; -1 left
+    // of the text). Past the last row: [line_count(), 0, false].
+    define _at_point(self, px: Int, py: Int, round: Bool) -> List {
+        row := self.top + (py - self.y) / self._line_h()
+        x := px - self.x - self._gutter_w() - 4
+        if self._wrapping() {
+            e := self._row_piece(row)
+            if e == null { return [self.buffer.line_count(), 0, false] }
+            line: Int = e[0]
+            a: Int = e[1]
+            b: Int = e[2]
+            last: Bool = e[4]
+            x = x - self._piece_indent(line, Bool(e[3]))          // (a later row: indented)
+            if x < 0 and not round { return [line, -1, false] }
+            v := self._vcol(line, a) + Int(Double(x) / self._char_wf() + (round ? 0.5 : 0.0))
+            col := self._col_at_vcol(line, v < 0 ? 0 : v)
+            if col < a { col = a }
+            most := last ? b : (b > a ? b - 1 : a)              // (a piece's end is the next one's start)
+            if col > most { col = most }
+            return [line, col, false]
+        }
+        lr := self.line_at_row(row)
+        line: Int = lr[0]
+        if Bool(lr[1]) { return [line, 0, true] }
+        x = x + self.scroll_x
+        if x < 0 and not round { return [line, -1, false] }
+        v := Int(Double(x) / self._char_wf() + (round ? 0.5 : 0.0))
+        if line >= self.buffer.line_count() { return [line, 0, false] }
+        return [line, self._col_at_vcol(line, v < 0 ? 0 : v), false]
+    }
+
+    // How many lines before `line` are shown (its place among them).
+    define _visible_index(self, line: Int) -> Int {
+        v := line
+        for x in self._hidden {
+            h: List = x
+            a: Int = h[0]
+            b: Int = h[1]
+            if a >= line { break }
+            v = v - ((b < line ? b : line - 1) - a + 1)
+        }
+        return v
+    }
+}

@@ -1,0 +1,404 @@
+// editor: CodeEditor — folding, breakpoints and the debugger's line, the gutter's change bars
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { _max, _min, _indent_width, _add_range }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // The line that is shown `v`th (past the end: a line >= line_count()).
+    define _line_of_visible(self, v: Int) -> Int {
+        line := v
+        for x in self._hidden {
+            h: List = x
+            a: Int = h[0]
+            if a > line { break }
+            line = line + (Int(h[1]) - a + 1)
+        }
+        return line
+    }
+
+    // ----- folding -----
+
+    --- `line` is hidden (inside a folded block). ---
+    define hidden(self, line: Int) -> Bool {
+        for x in self._hidden {
+            h: List = x
+            if line < Int(h[0]) { return false }
+            if line <= Int(h[1]) { return true }
+        }
+        return false
+    }
+
+    --- `line`, or (hidden) the line its fold shows instead: the first line of the outermost fold hiding it. ---
+    define shown_line(self, line: Int) -> Int {
+        for x in self._hidden {
+            h: List = x
+            if line < Int(h[0]) { return line }
+            if line <= Int(h[1]) { return Int(h[0]) - 1 }
+        }
+        return line
+    }
+
+    ---
+    The blocks that can fold: [start, end] each, by start — the lines
+    after a line indented deeper (to the last of them: a `}` under it
+    stays), a run of comment lines, a doc block (three dashes to three dashes).
+    ---
+    define fold_ranges(self) -> List {
+        lines := self.buffer.lines
+        n := lines.length()
+        found := {}
+        starts := []
+        // Indentation: a stack of [line, indent]; a line as deep or less closes them.
+        stack := []
+        last := -1                                        // the last line with text
+        for i: Int in 0..n {
+            line: String = lines[i]
+            if line.trim() == "" { continue }
+            d := _indent_width(line, self.tab_size)
+            while stack.length() > 0 {
+                top: List = stack[stack.length() - 1]
+                if Int(top[1]) < d { break }
+                stack.pop()
+                st: Int = top[0]
+                if last > st { _add_range(found, starts, st, last) }
+            }
+            stack.append([i, d])
+            last = i
+        }
+        while stack.length() > 0 {
+            top: List = stack.pop()
+            st: Int = top[0]
+            if last > st { _add_range(found, starts, st, last) }
+        }
+        // Comment runs and --- blocks.
+        mark := self.language != null ? self.language.line_comment() : ""
+        i := 0
+        while i < n {
+            t := String(lines[i]).trim()
+            if t == "---" {
+                j := i + 1
+                while j < n and String(lines[j]).trim() != "---" { j = j + 1 }
+                if j < n and j > i { _add_range(found, starts, i, j) }
+                i = j + 1
+                continue
+            }
+            if mark != "" and t.startswith(mark) {
+                j := i
+                while j + 1 < n and String(lines[j + 1]).trim().startswith(mark) { j = j + 1 }
+                if j > i { _add_range(found, starts, i, j) }
+                i = j + 1
+                continue
+            }
+            i = i + 1
+        }
+        starts.sort(fn(a, b) { return Int(a) - Int(b) })
+        out := []
+        for x in starts { out.append([Int(x), Int(found.get(String(x)))]) }
+        return out
+    }
+
+    --- The block that folds at `line` (its first line), null if none. ---
+    define fold_range_at(self, line: Int) -> List {
+        for x in self._blocks() {
+            r: List = x
+            if Int(r[0]) == line { return [Int(r[0]), Int(r[1])] }
+        }
+        return null
+    }
+
+    --- `line` starts a folded block. ---
+    define folded_at(self, line: Int) -> Bool {
+        for x in self.folds {
+            f: List = x
+            if Int(f[0]) == line { return true }
+        }
+        return false
+    }
+
+    ---
+    Fold the innermost block around `line` (-1: the cursor's) that isn't
+    folded yet (Ctrl+Shift+[; again: the one around it). The cursor, if
+    it's hidden then, goes to the block's first line.
+    ---
+    define fold(self, line: Int = -1) -> Bool {
+        if not self._can_fold() { return false }
+        at := line >= 0 ? line : self.cursor.line
+        best: List = null
+        for x in self._blocks() {
+            r: List = x
+            if Int(r[0]) <= at and at <= Int(r[1]) and not self.folded_at(Int(r[0])) { best = r }
+        }
+        if best == null { return false }
+        self._set_folds(self.folds, [best])
+        return true
+    }
+
+    --- Unfold the innermost folded block around `line` (-1: the cursor's) (Ctrl+Shift+]). ---
+    define unfold(self, line: Int = -1) -> Bool {
+        at := line >= 0 ? line : self.cursor.line
+        best := -1
+        i := 0
+        for x in self.folds {
+            f: List = x
+            if Int(f[0]) <= at and at <= Int(f[1]) { best = i }
+            i = i + 1
+        }
+        if best < 0 { return false }
+        kept := []
+        i = 0
+        for x in self.folds {
+            if i != best { kept.append(x) }
+            i = i + 1
+        }
+        self._set_folds(kept, [])
+        return true
+    }
+
+    --- Set the lines with a breakpoint (a debugger's: drawn as red dots, moved with edits). ---
+    define set_breakpoints(self, lines: List) -> void {
+        out := []
+        for x in lines {
+            n := Int(x)
+            if out.count(n) == 0 { out.append(n) }
+        }
+        out.sort(fn(a, b) { return Int(a) - Int(b) })
+        self.breakpoints = out
+    }
+
+    --- A breakpoint at `line` (or none any more): true if there's one now. ---
+    define toggle_breakpoint(self, line: Int) -> Bool {
+        kept := []
+        had := false
+        for x in self.breakpoints {
+            if Int(x) == line { had = true } else { kept.append(x) }
+        }
+        if not had { kept.append(line) }
+        self.set_breakpoints(kept)
+        return not had
+    }
+
+    --- The line a debugged program is paused at (-1: none): marked, and shown. ---
+    define set_stopped(self, line: Int) -> void {
+        self.stopped_line = line
+        if line >= 0 and line < self.buffer.line_count() {
+            self._reveal(line)
+            rows := self._rows_visible()
+            row := self.row_of(line)
+            if row < self.top or row >= self.top + rows { self.top = _max(0, row - rows / 3) }
+        }
+    }
+
+    // Lines added or taken out at `d`: the breakpoints after it move (one in
+    // the lines taken out: on `d`).
+    define _shift_breakpoints(self, d: Int, delta: Int) -> void {
+        if self.breakpoints.length() == 0 { return }
+        out := []
+        for x in self.breakpoints {
+            b := Int(x)
+            if b > d {
+                b = b + delta
+                if b < d { b = d }
+            }
+            if out.count(b) == 0 { out.append(b) }
+        }
+        self.breakpoints = out
+        if self.stopped_line > d { self.stopped_line = _max(d, self.stopped_line + delta) }
+    }
+
+    --- The gutter's arrow: the block starting at `line` folded, or unfolded. ---
+    define toggle_fold(self, line: Int) -> Bool {
+        if self.folded_at(line) {
+            kept := []
+            for x in self.folds {
+                f: List = x
+                if Int(f[0]) != line { kept.append(f) }
+            }
+            self._set_folds(kept, [])
+            return true
+        }
+        if not self._can_fold() { return false }
+        r := self.fold_range_at(line)
+        if r == null { return false }
+        self._set_folds(self.folds, [r])
+        return true
+    }
+
+    --- Fold every block (an outer one unfolded: the ones inside it still folded). ---
+    define fold_all(self) -> void {
+        if not self._can_fold() { return }
+        self._set_folds([], self._blocks())
+    }
+
+    --- Unfold every block. ---
+    define unfold_all(self) -> void {
+        self._set_folds([], [])
+    }
+
+    --- Fold the blocks `level` deep (1: the outermost; 2: the ones inside those — a struct's methods). ---
+    define fold_level(self, level: Int) -> void {
+        if not self._can_fold() { return }
+        ranges := self._blocks()
+        picked := []
+        open := []                                        // the ranges around the one looked at
+        for x in ranges {
+            r: List = x
+            kept := []
+            for y in open {
+                o: List = y
+                if Int(o[1]) >= Int(r[0]) { kept.append(o) }
+            }
+            open = kept
+            if open.length() + 1 == level { picked.append(r) }
+            open.append(r)
+        }
+        self._set_folds(self.folds, picked)
+    }
+
+    // (a diff's spacers and folding don't mix)
+    define _can_fold(self) -> Bool {
+        return self.folding and self.spacers.length() == 0
+    }
+
+    // The folds are `kept` and `more` (sorted, once each); the hidden lines
+    // again; the first line shown stays first; a hidden cursor to its fold's line.
+    define _set_folds(self, kept: List, more: List) -> void {
+        top_line := self._line_of_row(self.top)
+        seen := {}
+        all := []
+        for x in kept { all.append(x) }
+        for x in more { all.append(x) }
+        out := []
+        for x in all {
+            f: List = x
+            k := String(f[0])
+            if seen.has(k) { continue }
+            seen.set(k, true)
+            out.append([Int(f[0]), Int(f[1])])
+        }
+        out.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            return Int(x[0]) - Int(y[0])
+        })
+        self.folds = out
+        self._hidden_again()
+        if self.hidden(self.cursor.line) {
+            l := self.shown_line(self.cursor.line)
+            self.cursor = Pos(l, _min(self.cursor.col, self.buffer.line(l).length()))
+            self.anchor = self.cursor.copy()
+            self.extra = []
+        }
+        if self.hidden(self.anchor.line) { self.anchor = self.cursor.copy() }
+        self.top = self.row_of(top_line)
+        most := self.row_count() - 1
+        if self.top > most { self.top = most > 0 ? most : 0 }
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // The hidden lines from the folds: each fold's lines after its first, merged.
+    define _hidden_again(self) -> void {
+        out := []
+        for x in self.folds {
+            f: List = x
+            a := Int(f[0]) + 1
+            b: Int = f[1]
+            if b < a { continue }
+            if out.length() > 0 {
+                last: List = out[out.length() - 1]
+                if a <= Int(last[1]) + 1 {
+                    if b > Int(last[1]) { last[1] = b }
+                    continue
+                }
+            }
+            out.append([a, b])
+        }
+        self._hidden = out
+        self._rows_gen = self._rows_gen + 1
+    }
+
+    // Line `line` is to be seen (the cursor went there: a search, Go to
+    // Line, an edit): the folds hiding it open.
+    define _reveal(self, line: Int) -> void {
+        if self.folds.length() == 0 or not self.hidden(line) { return }
+        kept := []
+        for x in self.folds {
+            f: List = x
+            if not (Int(f[0]) < line and line <= Int(f[1])) { kept.append(f) }
+        }
+        self.folds = kept
+        self._hidden_again()
+    }
+
+    // An edit at line `d` (-1: anywhere), `delta` lines more: the folds
+    // move with the text; one whose block isn't one any more opens.
+    define _fix_folds(self, d: Int, delta: Int) -> void {
+        if self.folds.length() == 0 { return }
+        moved := []
+        for x in self.folds {
+            f: List = x
+            a: Int = f[0]
+            b: Int = f[1]
+            if d >= 0 and delta != 0 {
+                if a > d {
+                    a = a + delta
+                    b = b + delta
+                } elif b >= d {
+                    b = b + delta
+                }
+            }
+            moved.append([a, b])
+        }
+        ranges := {}
+        for x in self._blocks() {
+            r: List = x
+            ranges.set(String(r[0]), r[1])
+        }
+        kept := []
+        for x in moved {
+            f: List = x
+            k := String(f[0])
+            if ranges.has(k) { kept.append([Int(f[0]), Int(ranges.get(k))]) }
+        }
+        self.folds = kept
+        self._hidden_again()
+    }
+
+    // The line shown `by` rows from `line` (folded lines skipped; clamped to the text).
+    define _shown_step(self, line: Int, by: Int) -> Int {
+        row := self.row_of(line) + by
+        if row < 0 { row = 0 }
+        l := self._line_of_row(row)
+        if l >= self.buffer.line_count() { l = self.buffer.line_count() - 1 }
+        return l
+    }
+
+    // The line of row `row` (a spacer row: the line below it).
+    define _line_of_row(self, row: Int) -> Int {
+        lr := self.line_at_row(row)
+        return lr[0]
+    }
+
+    ---
+    Show the lines changed (from git's copy, say) as VS Code does, a bar at
+    the gutter's edge: `changes` [line, kind] lists, kind "added" (green),
+    "modified" (blue) or "deleted" (a red wedge: lines taken out above
+    `line`). They move with the text as it's edited, till given again.
+    Colours: the theme's "added", "modified", "deleted".
+    ---
+    define set_line_changes(self, changes: List) -> void {
+        sorted := []
+        for c in changes { sorted.append(c) }
+        sorted.sort(fn(a, b) {
+            x: List = a
+            y: List = b
+            p: Int = x[0]
+            q: Int = y[0]
+            return p - q
+        })
+        self.line_changes = sorted
+        self._line_count = self.buffer.line_count()
+    }
+}

@@ -1,0 +1,347 @@
+// editor: CodeEditor — the minimap and the scrollbars
+
+use ui
+use window
+use syntax
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .minimap_canvas use { _mm_draw_runs }
+from .util use { Found, MINIMAP_LINE_H, MINIMAP_MAX_W, _max, _min, Mark }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- scrollbars -----
+
+    // The bars' thickness (0: none).
+    define _sb_w(self) -> Int {
+        return self.scrollbars ? _max(8, self._char_w()) : 0
+    }
+
+    // The widest line's columns (worked out again after an edit).
+    define _widest_cols(self) -> Int {
+        if self._widest_key != self._rows_gen {
+            w := 0
+            for i: Int in 0..self.buffer.line_count() {
+                v := self._vcol(i, self.buffer.line(i).length())
+                if v > w { w = v }
+            }
+            self._widest = w
+            self._widest_key = self._rows_gen
+        }
+        return self._widest
+    }
+
+    // ----- the minimap -----
+
+    // What the bars and the minimap take at the right (px).
+    define _right_w(self) -> Int {
+        return self._sb_w() + self._mm_w()
+    }
+
+    // The minimap's width (0: none — off, or the editor too narrow for it).
+    define _mm_w(self) -> Int {
+        if not self.minimap or self.width < 320 { return 0 }
+        return _min(MINIMAP_MAX_W, self.width / 7)
+    }
+
+    // Its box: [x, y, w, h] ([] if none).
+    define _mm_box(self) -> List {
+        w := self._mm_w()
+        if w == 0 { return [] }
+        return [self.x + self.width - self._sb_w() - w, self.y, w, self.height]
+    }
+
+    define _in_minimap(self, px: Int, py: Int) -> Bool {
+        b := self._mm_box()
+        return b.length() > 0 and px >= Int(b[0]) and px < Int(b[0]) + Int(b[2]) and py >= Int(b[1]) and py < Int(b[1]) + Int(b[3])
+    }
+
+    ---
+    What the minimap shows, as lines: [first line drawn, first line in the
+    view, lines in the view, scrolls] — it scrolls when the file is taller
+    than it, in step with the view (the view's top at the top, its end at the end).
+    ---
+    define _mm_frame(self) -> List {
+        n := self.buffer.line_count()
+        h := Int(self._mm_box()[3])
+        fits := h / MINIMAP_LINE_H
+        top_line := self._line_of_row(self.top)
+        last := self._line_of_row(self.top + self._rows_visible() - 1)
+        shown := _max(1, last - top_line + 1)
+        if n <= fits { return [0, top_line, shown, false] }
+        span := _max(1, n - shown)
+        first := (n - fits) * _min(top_line, span) / span
+        return [first, top_line, shown, true]
+    }
+
+    // Lines from `d` on changed: their runs worked out again when drawn (-1: all of them).
+    define _mm_forget(self, d: Int) -> void {
+        f := d < 0 ? 0 : d
+        while self._mm_segs.length() > f { self._mm_segs.pop() }
+        self._mm_gen = self._mm_gen + 1
+    }
+
+    // Line `i`'s runs: [start col, end col, ink] for each piece of text that
+    // isn't spaces (its kind's colour, faded into the background: worked out
+    // once, not each frame).
+    define _mm_line(self, i: Int) -> List {
+        while self._mm_segs.length() <= i { self._mm_segs.append(null) }
+        got := self._mm_segs[i]
+        if got != null { return got }
+        line := self.buffer.line(i)
+        bg := self._color("background")
+        out := []
+        for x in self.highlighter.tokens(self.buffer.lines, i) {
+            tk: syntax.Token = x
+            col := tk.start
+            for p in line.substring(tk.start, tk.end).split(" ") {
+                piece: String = p
+                if piece != "" and piece != "\t" {
+                    a := self._tab_vcol(i, col)
+                    out.append([a, a + piece.length(), ui.mix(bg, self._color(tk.kind), 75)])
+                }
+                col = col + piece.length() + 1
+            }
+        }
+        self._mm_segs[i] = out
+        return out
+    }
+
+    define _draw_minimap(self, win: window.Window, t: ui.Theme) -> void {
+        b := self._mm_box()
+        if b.length() == 0 { return }
+        bx: Int = b[0]
+        by: Int = b[1]
+        bw: Int = b[2]
+        bh: Int = b[3]
+        bg := self._color("background")
+        win.clip(bx, by, bw, bh)
+        win.rect(bx, by, bw, bh, bg)
+        fr := self._mm_frame()
+        first: Int = fr[0]
+        lh := MINIMAP_LINE_H
+        n := self.buffer.line_count()
+        last := _min(n, first + bh / lh + 1)
+        // (the view: a box behind the text — stronger with the mouse on it or dragging)
+        near := self._sb_drag == "m" or self._in_minimap(self._mx, self._my)
+        sy := by + (Int(fr[1]) - first) * lh
+        win.rect(bx, sy, bw, Int(fr[2]) * lh, ui.mix(bg, self._color("text"), near ? 16 : 9))
+        x0 := bx + 4
+        // (the selection, behind the text)
+        if self.has_selection() {
+            s0 := self.selection_start()
+            s1 := self.selection_end()
+            ink := ui.mix(bg, self._color("selection"), 85)
+            for i: Int in _max(first, s0.line).._min(last, s1.line + 1) {
+                win.rect(bx, by + (i - first) * lh, bw, lh, ink)
+            }
+        }
+        _mm_draw_runs(self, win, bx, by, bw, bh, first, last, lh)          // (the text: from a canvas, drawn again when it changed)
+        // (on it: search matches, problems, the change bars at its edge)
+        for x in self.matches {
+            f: Found = x
+            ln := f.start.line
+            if ln < first or ln >= last { continue }
+            a := self._tab_vcol(ln, f.start.col)
+            e := f.end.line == ln ? self._tab_vcol(ln, f.end.col) : a + 2
+            win.rect(x0 + a, by + (ln - first) * lh, _max(2, e - a), lh, self._find_color("find_current", "#9e6a03"))
+        }
+        for x in self.marks {
+            m: Mark = x
+            if m.line < first or m.line >= last { continue }
+            a := self._tab_vcol(m.line, m.col)
+            e := m.end_col > m.col ? self._tab_vcol(m.line, m.end_col) : a + 3
+            win.rect(x0 + a, by + (m.line - first) * lh, _max(3, e - a), lh, self._mark_color(m.level))
+        }
+        for x in self.line_changes {
+            ch: List = x
+            ln: Int = ch[0]
+            if ln < first or ln >= last { continue }
+            kind := String(ch[1])
+            ink := kind == "added" ? self._find_color("added", "#2ea043") : (kind == "modified" ? self._find_color("modified", "#0078d4") : self._find_color("deleted", "#f85149"))
+            win.rect(bx, by + (ln - first) * lh, 2, kind == "deleted" ? 1 : lh, ink)
+        }
+        win.unclip()
+    }
+
+    // A press on the minimap: the view's box taken (a press beside it: the view there first, centred).
+    define _mm_press(self, px: Int, py: Int) -> Bool {
+        if not self._in_minimap(px, py) { return false }
+        b := self._mm_box()
+        fr := self._mm_frame()
+        lh := MINIMAP_LINE_H
+        sy := Int(b[1]) + (Int(fr[1]) - Int(fr[0])) * lh
+        sh := Int(fr[2]) * lh
+        self._sb_drag = "m"
+        if py >= sy and py < sy + sh {
+            self._sb_grab = py - sy
+            return true
+        }
+        line := _min(self.buffer.line_count() - 1, Int(fr[0]) + (py - Int(b[1])) / lh)
+        self._mm_to(line - Int(fr[2]) / 2)
+        self._sb_grab = sh / 2
+        return true
+    }
+
+    // The view's box dragged to y: the view there (the minimap scrolling with it, if it does).
+    define _mm_move(self, py: Int) -> void {
+        b := self._mm_box()
+        if b.length() == 0 { return }
+        fr := self._mm_frame()
+        lh := MINIMAP_LINE_H
+        at := py - self._sb_grab - Int(b[1])
+        n := self.buffer.line_count()
+        shown: Int = fr[2]
+        if not Bool(fr[3]) {
+            self._mm_to(at / lh)
+            return
+        }
+        room := _max(1, Int(b[3]) - shown * lh)
+        self._mm_to(_max(0, n - shown) * _min(_max(0, at), room) / room)
+    }
+
+    // The view's first line `line` (clamped).
+    define _mm_to(self, line: Int) -> void {
+        l := _min(_max(0, line), self.buffer.line_count() - 1)
+        self.top = self.row_of(l)
+        most := self.row_count() - 1
+        if self.top > most { self.top = _max(0, most) }
+    }
+
+    // The vertical bar: [x, y, w, h] of its track ([] when everything fits).
+    define _vbar(self) -> List {
+        if not self.scrollbars or self.width <= 0 { return [] }
+        rows := self.row_count()
+        if rows <= self._rows_visible() and self.top == 0 { return [] }
+        w := self._sb_w()
+        h := self.height - (self._hbar().length() > 0 ? w : 0)
+        return [self.x + self.width - w, self.y, w, h]
+    }
+
+    // The horizontal bar: [x, y, w, h] ([] when nothing is wider than the view, or it wraps).
+    define _hbar(self) -> List {
+        if not self.scrollbars or self.width <= 0 or self._wrapping() { return [] }
+        view := self.width - self._gutter_w() - 4 - self._right_w()
+        if self._col_x(self._widest_cols()) + 2 * self._char_w() <= view and self.scroll_x == 0 { return [] }
+        w := self._sb_w()
+        return [self.x + self._gutter_w(), self.y + self.height - w, self.width - self._gutter_w() - self._right_w(), w]
+    }
+
+    // The vertical thumb in its track: [y, h]; and the rows it stands for.
+    define _vthumb(self, bar: List) -> List {
+        h: Int = bar[3]
+        visible := self._rows_visible()
+        total := _max(1, self.row_count() + visible - 1)        // (the last row can be the top one)
+        th := _max(20, h * visible / total)
+        if th > h { th = h }
+        span := _max(1, total - visible)
+        return [Int(bar[1]) + (h - th) * _min(self.top, span) / span, th, span]
+    }
+
+    define _hthumb(self, bar: List) -> List {
+        w: Int = bar[2]
+        view := self.width - self._gutter_w() - 4 - self._right_w()
+        content := _max(view + 1, self._col_x(self._widest_cols()) + 2 * self._char_w())
+        tw := _max(20, w * view / content)
+        if tw > w { tw = w }
+        span := _max(1, content - view)
+        return [Int(bar[0]) + (w - tw) * _min(self.scroll_x, span) / span, tw, span]
+    }
+
+    define _draw_scrollbars(self, win: window.Window, t: ui.Theme) -> void {
+        win.clip(self.x, self.y, self.width, self.height)
+        near := self.hovered or self._sb_drag != ""
+        ink := ui.mix(self._color("text"), self._color("background"), near ? 28 : 14)
+        v := self._vbar()
+        if v.length() > 0 {
+            x: Int = v[0]
+            h: Int = v[3]
+            w: Int = v[2]
+            total := _max(1, self.row_count())
+            // (the overview: problems, matches, the cursor, where they are in the file)
+            for x0 in self.marks {
+                m: Mark = x0
+                my := Int(v[1]) + h * self.row_of(m.line) / total
+                win.rect(x + w / 2, my, w / 2, 2, self._mark_color(m.level))
+            }
+            for x0 in self.matches {
+                f: Found = x0
+                my := Int(v[1]) + h * self.row_of(f.start.line) / total
+                win.rect(x, my, w / 2, 2, self._find_color("find_match", "#623315"))
+            }
+            cy := Int(v[1]) + h * self.row_of_pos(self.cursor) / total
+            win.rect(x, cy, w, 2, ui.mix(self._color("cursor"), self._color("background"), 30))
+            th := self._vthumb(v)
+            win.round_rect(Double(x + 1), Double(Int(th[0])), Double(w - 2), Double(Int(th[1])), Double(w / 3), ink)
+        }
+        hb := self._hbar()
+        if hb.length() > 0 {
+            th := self._hthumb(hb)
+            win.round_rect(Double(Int(th[0])), Double(Int(hb[1]) + 1), Double(Int(th[1])), Double(Int(hb[3]) - 2), Double(Int(hb[3]) / 3), ink)
+        }
+        win.unclip()
+    }
+
+    // A press on a bar: its thumb taken (a press beside it: the thumb there first). True when it was on one.
+    define _sb_press(self, px: Int, py: Int) -> Bool {
+        v := self._vbar()
+        if v.length() > 0 and px >= Int(v[0]) and py >= Int(v[1]) and py < Int(v[1]) + Int(v[3]) {
+            th := self._vthumb(v)
+            if py < Int(th[0]) or py >= Int(th[0]) + Int(th[1]) {
+                self._sb_drag = "v"
+                self._sb_grab = Int(th[1]) / 2
+                self._sb_move(px, py)
+            } else {
+                self._sb_drag = "v"
+                self._sb_grab = py - Int(th[0])
+            }
+            return true
+        }
+        hb := self._hbar()
+        if hb.length() > 0 and py >= Int(hb[1]) and px >= Int(hb[0]) and px < Int(hb[0]) + Int(hb[2]) {
+            th := self._hthumb(hb)
+            if px < Int(th[0]) or px >= Int(th[0]) + Int(th[1]) {
+                self._sb_drag = "h"
+                self._sb_grab = Int(th[1]) / 2
+                self._sb_move(px, py)
+            } else {
+                self._sb_drag = "h"
+                self._sb_grab = px - Int(th[0])
+            }
+            return true
+        }
+        return false
+    }
+
+    // The thumb dragged to (px, py): the view there.
+    define _sb_move(self, px: Int, py: Int) -> void {
+        if self._sb_drag == "m" {
+            self._mm_move(py)
+        } elif self._sb_drag == "v" {
+            v := self._vbar()
+            if v.length() == 0 { return }
+            th := self._vthumb(v)
+            room := _max(1, Int(v[3]) - Int(th[1]))
+            at := _min(_max(0, py - self._sb_grab - Int(v[1])), room)
+            self.top = Int(th[2]) * at / room
+            most := self.row_count() - 1
+            if self.top > most { self.top = _max(0, most) }
+        } elif self._sb_drag == "h" {
+            hb := self._hbar()
+            if hb.length() == 0 { return }
+            th := self._hthumb(hb)
+            room := _max(1, Int(hb[2]) - Int(th[1]))
+            at := _min(_max(0, px - self._sb_grab - Int(hb[0])), room)
+            self.scroll_x = Int(th[2]) * at / room
+        }
+    }
+
+    // On a bar or the minimap (the pointer's an arrow there).
+    define _on_bar(self, px: Int, py: Int) -> Bool {
+        if self._in_minimap(px, py) { return true }
+        v := self._vbar()
+        if v.length() > 0 and px >= Int(v[0]) { return true }
+        hb := self._hbar()
+        return hb.length() > 0 and py >= Int(hb[1]) and px >= Int(hb[0])
+    }
+}

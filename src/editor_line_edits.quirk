@@ -1,0 +1,360 @@
+// editor: CodeEditor — whole lines and words: move / copy / join / sort lines, case, expanding and shrinking the selection
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { Sel, _max, _is_word, _leading_ws, _title_case }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    --- Move the selected lines (or the cursor's) up (`by` = -1) or down (1). ---
+    define move_lines(self, by: Int) -> void {
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        if (by < 0 and first == 0) or (by > 0 and last + 1 >= self.buffer.line_count()) { return }
+        self.buffer.seal()
+        block := self.buffer.get(Pos(first, 0), Pos(last, self.buffer.line(last).length()))
+        if by < 0 {
+            // The line above goes below the block.
+            above := self.buffer.line(first - 1)
+            self.buffer.delete(Pos(first - 1, 0), Pos(last, self.buffer.line(last).length()), cursor=self.cursor.copy(), group=true)
+            self.buffer.insert(Pos(first - 1, 0), block + "\n" + above, cursor=self.cursor.copy(), group=true)
+        } else {
+            // The line below goes above it.
+            below := self.buffer.line(last + 1)
+            self.buffer.delete(Pos(first, 0), Pos(last + 1, below.length()), cursor=self.cursor.copy(), group=true)
+            self.buffer.insert(Pos(first, 0), below + "\n" + block, cursor=self.cursor.copy(), group=true)
+        }
+        self.cursor = Pos(self.cursor.line + by, self.cursor.col)
+        self.anchor = Pos(self.anchor.line + by, self.anchor.col)
+        self.buffer.seal()
+        self._changed()
+    }
+
+    // ----- line and selection commands -----
+
+    --- Copy the selected lines (or the cursor's) above (`by` -1) or below (1) them: the copy selected (Shift+Alt+Up / Down). ---
+    define copy_lines(self, by: Int) -> void {
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        block := self.buffer.get(Pos(first, 0), Pos(last, self.buffer.line(last).length()))
+        self.buffer.seal()
+        self.buffer.insert(Pos(last, self.buffer.line(last).length()), "\n" + block, cursor=self.cursor.copy(), group=true)
+        if by > 0 {
+            n := last - first + 1
+            self.cursor = Pos(self.cursor.line + n, self.cursor.col)
+            self.anchor = Pos(self.anchor.line + n, self.anchor.col)
+        }
+        self.buffer.seal()
+        self._changed()
+    }
+
+    --- Duplicate Selection: the selected text again after it (the copy selected); nothing selected: the line, below. ---
+    define duplicate_selection(self) -> void {
+        if not self.has_selection() {
+            self.copy_lines(1)
+            return
+        }
+        s := self.selection_start()
+        e := self.selection_end()
+        text := self.buffer.get(s, e)
+        self.buffer.seal()
+        self.move_to(e)
+        self.insert(text)
+        self.select(e, self.cursor.copy())
+        self.buffer.seal()
+    }
+
+    --- A new line below the cursor's (`by` -1: above), indented like it, the cursor on it (Ctrl+Enter / Ctrl+Shift+Enter). ---
+    define insert_line(self, by: Int) -> void {
+        line := self.cursor.line
+        lead := _leading_ws(self.buffer.line(line))
+        self.buffer.seal()
+        if by > 0 {
+            self.move_to(Pos(line, self.buffer.line(line).length()))
+            self.insert("\n" + lead)
+        } else {
+            self.move_to(Pos(line, 0))
+            self.insert(lead + "\n")
+            self.move_to(Pos(line, lead.length()))
+        }
+        self.buffer.seal()
+    }
+
+    --- Join Lines: the selected lines (or the cursor's and the next) into one, a space between (the next's indentation dropped). ---
+    define join_lines(self) -> void {
+        r := self._selected_lines()
+        first := Int(r[0])
+        last := Int(r[1])
+        if last == first { last = first + 1 }
+        if last >= self.buffer.line_count() { return }
+        joined := self.buffer.line(first).rstrip()
+        at := joined.length()
+        for l: Int in first + 1..last + 1 {
+            t := self.buffer.line(l).trim()
+            if t == "" { continue }
+            at = joined.length()
+            joined = joined == "" ? t : joined + " " + t
+        }
+        self.buffer.seal()
+        self.select(Pos(first, 0), Pos(last, self.buffer.line(last).length()))
+        self.insert(joined)
+        self.move_to(Pos(first, at))                         // (where the last line joined: its space)
+        self.buffer.seal()
+    }
+
+    --- Transform to Uppercase / Lowercase / Title Case (`kind` "upper", "lower", "title"): the selection (none: the word at the cursor), each cursor's. ---
+    define transform_case(self, kind: String) -> void {
+        self.buffer.seal()
+        self._each(fn(i) {
+            if not self.has_selection() {
+                w := self._word_around(self.cursor)
+                if w == null { return }
+                self.select(w[0], w[1])
+            }
+            a := self.selection_start()
+            b := self.selection_end()
+            text := self.buffer.get(a, b)
+            out := kind == "upper" ? text.upper() : (kind == "lower" ? text.lower() : _title_case(text))
+            if out == text { return }
+            self.insert(out)
+            self.select(a, self.cursor.copy())
+        })
+        self.buffer.seal()
+        self._changed()
+    }
+
+    --- Sort the selected lines (none: every line), A to Z (`descending`: Z to A). ---
+    define sort_lines(self, descending: Bool = false) -> void {
+        first := 0
+        last := self.buffer.line_count() - 1
+        if self.has_selection() {
+            r := self._selected_lines()
+            first = Int(r[0])
+            last = Int(r[1])
+        } elif last > 0 and self.buffer.line(last) == "" {
+            last = last - 1                                   // (the empty line after the last newline stays last)
+        }
+        if last <= first { return }
+        lines := []
+        for l: Int in first..last + 1 { lines.append(self.buffer.line(l)) }
+        lines.sort(fn(a, b) {
+            x := String(a)
+            y := String(b)
+            c := x < y ? -1 : (x > y ? 1 : 0)
+            return descending ? -c : c
+        })
+        self.buffer.seal()
+        self.select(Pos(first, 0), Pos(last, self.buffer.line(last).length()))
+        self.insert("\n".join(lines))
+        self.select(Pos(first, 0), Pos(last, self.buffer.line(last).length()))
+        self.buffer.seal()
+    }
+
+    ---
+    Expand Selection (Shift+Alt+Right): to the word, the string, what's
+    in the brackets, the brackets too, the line, then the whole text — the
+    next bigger each time. Shrink Selection (Shift+Alt+Left) goes back.
+    ---
+    define expand_selection(self) -> void {
+        s := self.selection_start()
+        e := self.selection_end()
+        best: List = null
+        best_size := -1
+        for x in self._expand_candidates(s, e) {
+            c: List = x
+            a: Pos = c[0]
+            b: Pos = c[1]
+            if (a.before(s) or a.same(s)) and (e.before(b) or e.same(b)) and not (a.same(s) and b.same(e)) {
+                size := self._offset(b) - self._offset(a)
+                if best == null or size < best_size {
+                    best = c
+                    best_size = size
+                }
+            }
+        }
+        if best == null { return }
+        before := Sel(self.anchor.copy(), self.cursor.copy())
+        self.select(best[0], best[1])
+        self._expanded.append([before, Sel(self.anchor.copy(), self.cursor.copy())])
+    }
+
+    --- Shrink Selection: back to what Expand Selection grew this one from (none: the cursor alone). ---
+    define shrink_selection(self) -> void {
+        if self._expanded.length() > 0 {
+            step: List = self._expanded[self._expanded.length() - 1]
+            grown: Sel = step[1]
+            if grown.anchor.same(self.anchor) and grown.cursor.same(self.cursor) {
+                self._expanded.remove_at(self._expanded.length() - 1)
+                was: Sel = step[0]
+                self.select(was.anchor, was.cursor)
+                return
+            }
+            self._expanded = []                               // (the selection changed since: those steps are another's)
+        }
+        if self.has_selection() { self.move_to(self.cursor) }
+    }
+
+    // The places Expand Selection can grow to around [s, e]: [start, end] each.
+    define _expand_candidates(self, s: Pos, e: Pos) -> List {
+        out := []
+        w := self._word_around(s)
+        if w != null { out.append(w) }
+        // the string (or comment) the selection's in: its text, then with its quotes
+        if s.line == e.line {
+            line := self.buffer.line(s.line)
+            inside := (s.col < line.length() and not self._code_at(s.line, s.col)) or (s.col > 0 and not self._code_at(s.line, s.col - 1))
+            if inside {
+                a := s.col
+                if a >= line.length() or self._code_at(s.line, a) { a = a - 1 }
+                while a > 0 and not self._code_at(s.line, a - 1) { a = a - 1 }
+                b := _max(e.col, a + 1)
+                while b < line.length() and not self._code_at(s.line, b) { b = b + 1 }
+                out.append([Pos(s.line, a), Pos(s.line, b)])
+                q := line[a]
+                if b - a >= 2 and (q == "\"" or q == "'" or q == "`") and line[b - 1] == q { out.append([Pos(s.line, a + 1), Pos(s.line, b - 1)]) }
+            }
+        }
+        // the brackets around: what's in them, then them too (each pair out from here)
+        from := s
+        to := e
+        for k: Int in 0..20 {
+            pair := self._enclosing(from, to)
+            if pair == null { break }
+            o: Pos = pair[0]
+            c: Pos = pair[1]
+            out.append([Pos(o.line, o.col + 1), c.copy()])
+            // (a block's insides: its whole lines between)
+            if c.line > o.line + 1 { out.append([Pos(o.line + 1, 0), Pos(c.line - 1, self.buffer.line(c.line - 1).length())]) }
+            out.append([o.copy(), Pos(c.line, c.col + 1)])
+            from = o
+            to = Pos(c.line, c.col + 1)
+        }
+        // the line's text, then the lines
+        lt := self.buffer.line(s.line)
+        lead := _leading_ws(lt).length()
+        if e.line == s.line { out.append([Pos(s.line, lead), Pos(s.line, lt.rstrip().length())]) }
+        out.append([Pos(s.line, 0), Pos(e.line, self.buffer.line(e.line).length())])
+        out.append([Pos(0, 0), self.buffer.end()])
+        return out
+    }
+
+    // The word at `p` (or just before it): [start, end]; null if none.
+    define _word_around(self, p: Pos) -> List {
+        line := self.buffer.line(p.line)
+        a := p.col
+        if (a >= line.length() or not _is_word(line[a])) and a > 0 and _is_word(line[a - 1]) { a = a - 1 }
+        if a >= line.length() or not _is_word(line[a]) { return null }
+        b := a
+        while a > 0 and _is_word(line[a - 1]) { a = a - 1 }
+        while b < line.length() and _is_word(line[b]) { b = b + 1 }
+        return [Pos(p.line, a), Pos(p.line, b)]
+    }
+
+    // The innermost bracket pair around [s, e] (code only, not strings): [open Pos, close Pos]; null if none.
+    define _enclosing(self, s: Pos, e: Pos) -> List {
+        opens := "([{"
+        closes := ")]}"
+        depth := [0, 0, 0]
+        l := s.line
+        c := s.col - 1
+        steps := 0
+        o: Pos = null
+        k := -1
+        // back from s: the first opener not closed in between
+        while l >= 0 and steps < 200000 {
+            text := self.buffer.line(l)
+            if c >= text.length() { c = text.length() - 1 }
+            while c >= 0 {
+                steps = steps + 1
+                ch := text[c]
+                ci := closes.find(ch, 0)
+                oi := opens.find(ch, 0)
+                if (ci >= 0 or oi >= 0) and self._code_at(l, c) {
+                    if ci >= 0 {
+                        depth[ci] = Int(depth[ci]) + 1
+                    } elif Int(depth[oi]) > 0 {
+                        depth[oi] = Int(depth[oi]) - 1
+                    } else {
+                        o = Pos(l, c)
+                        k = oi
+                        break
+                    }
+                }
+                c = c - 1
+            }
+            if o != null { break }
+            l = l - 1
+            c = 100000000
+        }
+        if o == null { return null }
+        // forward from e: its closer
+        d := 0
+        l = e.line
+        c = e.col
+        steps = 0
+        while l < self.buffer.line_count() and steps < 200000 {
+            text := self.buffer.line(l)
+            while c < text.length() {
+                steps = steps + 1
+                ch := text[c]
+                if (ch == opens[k] or ch == closes[k]) and self._code_at(l, c) {
+                    if ch == opens[k] {
+                        d = d + 1
+                    } elif d > 0 {
+                        d = d - 1
+                    } else {
+                        return [o, Pos(l, c)]
+                    }
+                }
+                c = c + 1
+            }
+            l = l + 1
+            c = 0
+        }
+        return null
+    }
+
+    // `p` as a character offset in the text (the lines' lengths and their newlines).
+    define _offset(self, p: Pos) -> Int {
+        n := 0
+        for l: Int in 0..p.line { n = n + self.buffer.line(l).length() + 1 }
+        return n + p.col
+    }
+
+    define _changed(self) -> void {
+        if not self._kept_shape(self.buffer.take_edit()) { self._blocks_gen = self._blocks_gen + 1 }
+        d := self.buffer.take_dirty()
+        self.last_dirty = d
+        if d >= 0 { self.highlighter.changed(d) }
+        self._mm_forget(d)
+        if self.search_text != "" { self._find_all() }
+        self._fix_folds(d, self.buffer.line_count() - self._line_count)
+        self._snippet_edited()
+        if self._peek != null { self.close_peek() }        // (its lines no longer the text's)
+        self._rows_gen = self._rows_gen + 1                 // (wrapping: the rows again — a typed group keeps its version)
+        self.occurrences = []                               // (a server's: their places moved; asked again)
+        self._shift_marks(d)
+        self._hover_at = null
+        self._hover_text = ""
+        self._goal_col = -1
+        self._scroll_to_cursor()
+        if self.on_change != null { self.on_change(self) }
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // True if `e` (TextBuffer.take_edit's) left its line as it was for the
+    // blocks: as blank, as indented, a comment / --- as much.
+    define _kept_shape(self, e: List) -> Bool {
+        if e == null { return false }
+        li: Int = e[0]
+        col: Int = e[1]
+        ins: String = e[2]
+        gone: String = e[3]
+        now := self.buffer.line(li)
+        before := ins != "" ? now.substring(0, col) + now.substring(col + ins.length(), now.length()) : now.substring(0, col) + gone + now.substring(col, now.length())
+        return self._shape(before) == self._shape(now)
+    }
+}

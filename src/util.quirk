@@ -1,0 +1,283 @@
+// editor: what the editor's parts share — selections, matches, marks, the minimap's sizes, small helpers
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+from .buffer use { Pos, _min_pos, _max_pos }
+
+// ===== multiple cursors =====
+
+--- One of the cursors: where it is (`cursor`), where its selection starts (`anchor`). ---
+struct Sel {
+    anchor: Pos
+    cursor: Pos
+    goal: Int                // the column Up / Down keep (-1: the cursor's)
+
+    define __init(self, anchor: Pos, cursor: Pos) -> void {
+        self.anchor = anchor
+        self.cursor = cursor
+        self.goal = -1
+    }
+
+    define start(self) -> Pos {
+        return _min_pos(self.anchor, self.cursor)
+    }
+
+    define end(self) -> Pos {
+        return _max_pos(self.anchor, self.cursor)
+    }
+
+    define empty(self) -> Bool {
+        return self.anchor.same(self.cursor)
+    }
+}
+
+// ===== search =====
+
+--- A match of a search: from `start` to `end` (on one line); a regex's `groups`. ---
+struct Found {
+    start: Pos
+    end: Pos
+    groups: List
+
+    define __init(self, start: Pos, end: Pos, groups: List = null) -> void {
+        self.start = start
+        self.end = end
+        self.groups = groups != null ? groups : []
+    }
+}
+
+MINIMAP_LINE_H := 2       // a line in the minimap (px)
+
+MINIMAP_MAX_W := 100      // its widest (px)
+
+define _max(a: Int, b: Int) -> Int {
+    return a > b ? a : b
+}
+
+define _min(a: Int, b: Int) -> Int {
+    return a < b ? a : b
+}
+
+// The most matches a search keeps (a one-letter search in a big file).
+_MAX_MATCHES := 20000
+
+// A whole word: no word character just before `a` or at `b`.
+define _word_at(line: String, a: Int, b: Int) -> Bool {
+    if a > 0 and _is_word(line[a - 1]) { return false }
+    if b < line.length() and _is_word(line[b]) { return false }
+    return true
+}
+
+// `repl` for a regex match: \0 the whole match, \1 .. \9 its groups, \\ a
+// backslash, \n a new line, \t a tab.
+define _expand(repl: String, whole: String, groups: List) -> String {
+    if not repl.contains("\\") { return repl }
+    out := ""
+    i := 0
+    n := repl.length()
+    while i < n {
+        c := repl[i]
+        if c == "\\" and i + 1 < n {
+            d := repl[i + 1]
+            if d >= "0" and d <= "9" {
+                k := d.code(0) - 48
+                if k == 0 {
+                    out = out + whole
+                } elif k <= groups.length() {
+                    out = out + String(groups[k - 1])
+                }
+                i = i + 2
+                continue
+            }
+            if d == "n" { out = out + "\n" } elif d == "t" { out = out + "\t" } else { out = out + d }
+            i = i + 2
+            continue
+        }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
+// ===== marks (diagnostics) =====
+
+---
+A problem to show in the text: a wavy line under `line` from `col` to
+`end_col` (-1: the word at `col`), red for "error", yellow for "warning",
+blue for "info"; `message` shows when the mouse is over it.
+---
+struct Mark {
+    line: Int
+    col: Int
+    end_col: Int
+    level: String
+    message: String
+
+    define __init(self, line: Int, col: Int, message: String, level: String = "error", end_col: Int = -1) -> void {
+        self.line = line
+        self.col = col
+        self.end_col = end_col
+        self.level = level
+        self.message = message
+    }
+}
+
+// ===== the widget =====
+
+define _is_word(c: String) -> Bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+}
+
+define _leading_ws(s: String) -> String {
+    i := 0
+    while i < s.length() and (s[i] == " " or s[i] == "\t") { i = i + 1 }
+    return s.substring(0, i)
+}
+
+_closers := {"(": ")", "[": "]", "{": "}"}
+
+// `items` ([line, ...] lists) sorted by line (then the next field).
+define _by_line(items: List) -> List {
+    out := []
+    for x in items { out.append(x) }
+    out.sort(fn(a, b) {
+        p: List = a
+        q: List = b
+        if Int(p[0]) != Int(q[0]) { return Int(p[0]) - Int(q[0]) }
+        if p.length() > 2 and q.length() > 2 { return Int(p[1]) - Int(q[1]) }
+        return 0
+    })
+    return out
+}
+
+---
+[line, ...] lists after an edit from line `d` that added (`delta` > 0) or
+took out lines: those below move with their text; those of a line taken
+out go; `keep_at_d`: those on line `d` stay (a spacer above it), else go.
+---
+define _shift_lines(items: List, d: Int, delta: Int, keep_at_d: Bool) -> List {
+    if items.length() == 0 { return items }
+    out := []
+    for x in items {
+        it: List = x
+        ln: Int = it[0]
+        if ln == d and not keep_at_d { continue }
+        if ln > d {
+            ln = ln + delta
+            if ln < d { continue }                   // (its line was taken out)
+        }
+        moved := [ln]
+        for k: Int in 1..it.length() { moved.append(it[k]) }
+        out.append(moved)
+    }
+    return out
+}
+
+// A line's indentation, a tab as `tab` columns.
+define _indent_width(line: String, tab: Int) -> Int {
+    w := 0
+    for i: Int in 0..line.length() {
+        c := line[i]
+        if c == " " {
+            w = w + 1
+        } elif c == "\t" {
+            w = w + tab - (w % tab)
+        } else {
+            return w
+        }
+    }
+    return w
+}
+
+// A fold range [start, end] (once per start: the first found, the indentation's).
+define _add_range(found: Map, starts: List, start: Int, end: Int) -> void {
+    k := String(start)
+    if found.has(k) { return }
+    found.set(k, end)
+    starts.append(start)
+}
+
+// `text` split for word wrap: [start, end] columns of each piece, each at
+// most `cols` wide (tabs to `tab`'s stops) — broken after the last space
+// that fits, else (one long word) where it fills the row.
+define _pieces(text: String, cols: Int, tab: Int) -> List {
+    n := text.length()
+    if n <= cols and not text.contains("\t") { return [[0, n]] }
+    v := [0]
+    w := 0
+    for k: Int in 0..n {
+        w = text[k] == "\t" ? w + tab - (w % tab) : w + 1
+        v.append(w)
+    }
+    if w <= cols { return [[0, n]] }
+    ind := _wrap_indent(text, cols, tab)                 // (the rows after the first: that much narrower)
+    out := []
+    a := 0
+    while a < n {
+        room := a == 0 ? cols : cols - ind
+        b := a
+        while b < n and Int(v[b + 1]) - Int(v[a]) <= room { b = b + 1 }
+        if b >= n {
+            out.append([a, n])
+            break
+        }
+        k := b
+        while k > a and text[k - 1] != " " { k = k - 1 }
+        if k > a { b = k }
+        if b == a { b = a + 1 }
+        out.append([a, b])
+        a = b
+    }
+    return out
+}
+
+// The columns a wrapped line's later rows are indented by: its own
+// indentation (VS Code's "same"), none when that's over half the row.
+define _wrap_indent(text: String, cols: Int, tab: Int) -> Int {
+    w := 0
+    for k: Int in 0..text.length() {
+        c := text[k]
+        if c == " " {
+            w = w + 1
+        } elif c == "\t" {
+            w = w + tab - (w % tab)
+        } else {
+            break
+        }
+    }
+    return w * 2 > cols ? 0 : w
+}
+
+// Where `c` is last in `s` (-1: not there).
+define _last_of(s: String, c: String) -> Int {
+    i := s.length() - 1
+    while i >= 0 {
+        if s[i] == c { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+// A peek's lines shown at once (the wheel: the rest).
+define _peek_rows() -> Int {
+    return 12
+}
+
+// Each word's first letter upper case, the rest lower ("hello wORLD" → "Hello World").
+define _title_case(s: String) -> String {
+    out := ""
+    start := true
+    for c in s.split("") {
+        ch: String = c
+        if ch == "" { continue }
+        if _is_word(ch) and ch != "_" {
+            out = out + (start ? ch.upper() : ch.lower())
+            start = false
+        } else {
+            out = out + ch
+            start = true
+        }
+    }
+    return out
+}

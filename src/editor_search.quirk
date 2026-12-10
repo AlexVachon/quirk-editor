@@ -1,0 +1,316 @@
+// editor: CodeEditor — find and replace, matching brackets, occurrences of the word at the cursor
+
+use syntax
+use regex
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .find_bar use { FindBar }
+from .util use { Found, _MAX_MATCHES, _word_at, _expand, _is_word }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    // ----- search -----
+
+    ---
+    Search the text for `text` (case ignored unless `case_sensitive`; only
+    whole words with `whole_word`; a POSIX regular expression with
+    `use_regex`). The matches are in `matches` (kept up to date as the text
+    changes) and drawn highlighted; returns how many. A regex that doesn't
+    compile gives none and says why in `search_error`.
+    ---
+    define search(self, text: String, case_sensitive: Bool = false, whole_word: Bool = false, use_regex: Bool = false) -> Int {
+        self.search_text = text
+        self.search_case = case_sensitive
+        self.search_word = whole_word
+        self.search_regex = use_regex
+        self._find_all()
+        return self.matches.length()
+    }
+
+    --- Stop searching (no highlights). ---
+    define clear_search(self) -> void {
+        self.search_text = ""
+        self.search_error = ""
+        self.matches = []
+    }
+
+    define _find_all(self) -> void {
+        found := []
+        self.search_error = ""
+        q := self.search_text
+        if q == "" {
+            self.matches = found
+            return
+        }
+        rx: regex.Regex = null
+        needle := self.search_case ? q : q.lower()
+        if self.search_regex {
+            try {
+                rx = regex.compile(q, self.search_case ? "" : "i")
+            } catch (e: Exception) {
+                self.search_error = e.message
+                self.matches = found
+                return
+            }
+        }
+        i := 0
+        n := self.buffer.line_count()
+        while i < n and found.length() < _MAX_MATCHES {
+            line := self.buffer.line(i)
+            if rx != null {
+                for x in rx.find_all(line) {
+                    m: regex.Match = x
+                    if m.end == m.start { continue }            // (an empty match: nothing to show)
+                    if self.search_word and not _word_at(line, m.start, m.end) { continue }
+                    found.append(Found(Pos(i, m.start), Pos(i, m.end), m.groups))
+                }
+            } else {
+                hay := self.search_case ? line : line.lower()
+                at := hay.find(needle, 0)
+                while at >= 0 {
+                    if self.search_word and not _word_at(line, at, at + needle.length()) {
+                        at = hay.find(needle, at + 1)
+                        continue
+                    }
+                    found.append(Found(Pos(i, at), Pos(i, at + needle.length())))
+                    at = hay.find(needle, at + needle.length())
+                }
+            }
+            i = i + 1
+        }
+        self.matches = found
+    }
+
+    --- The index of the match that is selected, -1 if none is. ---
+    define match_index(self) -> Int {
+        if not self.has_selection() { return -1 }
+        s := self.selection_start()
+        e := self.selection_end()
+        i := self._first_match_from(s)
+        if i < self.matches.length() {
+            f: Found = self.matches[i]
+            if f.start.same(s) and f.end.same(e) { return i }
+        }
+        return -1
+    }
+
+    // The first match starting at or after `p` (matches.length() if none).
+    define _first_match_from(self, p: Pos) -> Int {
+        lo := 0
+        hi := self.matches.length()
+        while lo < hi {
+            mid := (lo + hi) / 2
+            f: Found = self.matches[mid]
+            if f.start.before(p) { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    ---
+    Select the next match after the cursor (`backward`: the one before),
+    going round at the end; false when there are none.
+    ---
+    define find_next(self, backward: Bool = false) -> Bool {
+        n := self.matches.length()
+        if n == 0 { return false }
+        i := 0
+        if backward {
+            i = self._first_match_from(self.selection_start()) - 1
+            if i < 0 { i = n - 1 }
+        } else {
+            after := self.has_selection() ? self.selection_end() : self.cursor
+            i = self._first_match_from(after)
+            if i >= n { i = 0 }
+        }
+        self._select_match(i)
+        return true
+    }
+
+    --- Select the first match at or after `p` (going round); false when there are none. ---
+    define find_from(self, p: Pos) -> Bool {
+        n := self.matches.length()
+        if n == 0 { return false }
+        i := self._first_match_from(p)
+        self._select_match(i >= n ? 0 : i)
+        return true
+    }
+
+    define _select_match(self, i: Int) -> void {
+        f: Found = self.matches[i]
+        self.buffer.seal()
+        self.select(f.start, f.end)
+    }
+
+    // What match `f` is replaced with.
+    define _replacement(self, f: Found, repl: String) -> String {
+        if not self.search_regex { return repl }
+        return _expand(repl, self.buffer.get(f.start, f.end), f.groups)
+    }
+
+    ---
+    Replace the selected match with `repl` (a regex search: `\\1`... are its
+    groups) and select the next one; with no match selected, just select
+    the next. True if something was replaced.
+    ---
+    define replace_next(self, repl: String) -> Bool {
+        i := self.match_index()
+        if i < 0 {
+            self.find_next()
+            return false
+        }
+        f: Found = self.matches[i]
+        text := self._replacement(f, repl)
+        before := self.cursor.copy()
+        self.buffer.seal()
+        self.buffer.delete(f.start, f.end, cursor=before, group=true)
+        end := self.buffer.insert(f.start, text, cursor=before, group=true)
+        self.buffer.seal()
+        self.cursor = end
+        self.anchor = end.copy()
+        self._changed()
+        if self.matches.length() > 0 { self.find_from(end) }
+        return true
+    }
+
+    --- Replace every match with `repl` — one undo step; returns how many. ---
+    define replace_all(self, repl: String) -> Int {
+        n := self.matches.length()
+        if n == 0 { return 0 }
+        texts := []
+        for x in self.matches {
+            f: Found = x
+            texts.append(self._replacement(f, repl))
+        }
+        before := self.cursor.copy()
+        self.buffer.seal()
+        i := n - 1
+        while i >= 0 {                          // from the end: the earlier positions stay right
+            f: Found = self.matches[i]
+            self.buffer.delete(f.start, f.end, cursor=before, group=true)
+            self.buffer.insert(f.start, String(texts[i]), cursor=before, group=true)
+            i = i - 1
+        }
+        self.buffer.seal()
+        self.cursor = self.buffer.clamp(self.cursor)
+        self.anchor = self.cursor.copy()
+        self._changed()
+        return n
+    }
+
+    ---
+    Show the find bar (Ctrl+F; `replace=true`: with the replace field,
+    Ctrl+H) and give it the keys. The selected text (on one line) is what
+    it searches for.
+    ---
+    define open_find(self, replace: Bool = false) -> FindBar {
+        if self.find_bar == null { self.find_bar = FindBar(self) }
+        self.find_bar.open(replace)
+        return self.find_bar
+    }
+
+    --- Hide the find bar (Escape) and stop searching. ---
+    define close_find(self) -> void {
+        if self.find_bar != null { self.find_bar.close() }
+    }
+
+    define _finding(self) -> Bool {
+        return self.find_bar != null and self.find_bar.is_open
+    }
+
+    // ----- brackets, occurrences -----
+
+    ---
+    The bracket next to the cursor (the one after it, else the one before)
+    and its pair: [Pos, Pos], null when there's none — brackets in strings
+    and comments (the colours say) don't count; at most 2000 lines away.
+    ---
+    define matching_bracket(self) -> List {
+        key := String(self._rows_gen) + "|" + String(self.cursor.line) + ":" + String(self.cursor.col)
+        if key == self._bm_key { return self._bm.length() > 0 ? self._bm : null }
+        self._bm_key = key
+        self._bm = []
+        c := self.cursor
+        line := self.buffer.line(c.line)
+        at := -1
+        if c.col < line.length() and "()[]{}".contains(line[c.col]) and self._code_at(c.line, c.col) { at = c.col }
+        elif c.col > 0 and "()[]{}".contains(line[c.col - 1]) and self._code_at(c.line, c.col - 1) { at = c.col - 1 }
+        if at < 0 { return null }
+        ch := line[at]
+        opens := "([{"
+        closes := ")]}"
+        k := opens.find(ch, 0)
+        forward := k >= 0
+        want := forward ? closes[k] : opens[closes.find(ch, 0)]
+        depth := 0
+        l := c.line
+        col := at
+        steps := 0
+        while l >= 0 and l < self.buffer.line_count() and steps < 2000 {
+            text := self.buffer.line(l)
+            i := l == c.line ? col : (forward ? 0 : text.length() - 1)
+            while i >= 0 and i < text.length() {
+                x := text[i]
+                if (x == ch or x == want) and self._code_at(l, i) {
+                    if x == ch { depth = depth + 1 } else { depth = depth - 1 }
+                    if depth == 0 {
+                        self._bm = [Pos(c.line, at), Pos(l, i)]
+                        return self._bm
+                    }
+                }
+                i = forward ? i + 1 : i - 1
+            }
+            l = forward ? l + 1 : l - 1
+            steps = steps + 1
+        }
+        return null
+    }
+
+    // (line, col) is code, not a string's or a comment's (the colours say).
+    define _code_at(self, line: Int, col: Int) -> Bool {
+        for tk in self.highlighter.tokens(self.buffer.lines, line) {
+            t: syntax.Token = tk
+            if col >= t.start and col < t.end {
+                return not (t.kind == "string" or t.kind == "comment" or t.kind == "doc" or t.kind == "escape")
+            }
+        }
+        return true
+    }
+
+    --- The uses of the name at the cursor ([line, start col, end col] each, a language server's), shaded. ---
+    define set_occurrences(self, places: List) -> void {
+        self.occurrences = places
+    }
+
+    // The uses to shade now: those set, else (word_occurrences) the word
+    // at the cursor's whole-word uses in the rows shown — none while text is selected.
+    define _occurrences_now(self, first: Int, last: Int) -> List {
+        if self.has_selection() { return [] }
+        if self.occurrences.length() > 0 { return self.occurrences }
+        if not self.word_occurrences { return [] }
+        line := self.buffer.line(self.cursor.line)
+        a := self.cursor.col
+        b := a
+        while a > 0 and _is_word(line[a - 1]) { a = a - 1 }
+        while b < line.length() and _is_word(line[b]) { b = b + 1 }
+        if b - a < 2 { return [] }
+        word := line.substring(a, b)
+        if word[0] >= "0" and word[0] <= "9" { return [] }
+        out := []
+        for i: Int in first..(last + 1) {
+            if i >= self.buffer.line_count() { break }
+            t := self.buffer.line(i)
+            from := 0
+            while true {
+                k := t.find(word, from)
+                if k < 0 { break }
+                e := k + word.length()
+                if (k == 0 or not _is_word(t[k - 1])) and (e >= t.length() or not _is_word(t[e])) and self._code_at(i, k) {
+                    out.append([i, k, e])
+                }
+                from = k + 1
+            }
+        }
+        return out.length() > 1 ? out : []
+    }
+}

@@ -1,0 +1,130 @@
+// editor: CodeEditor — marks (problems): which is where, the next one, keeping them in place as the text changes, squiggles
+
+use window
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from .buffer use { Pos }
+from .util use { Mark, _is_word, _shift_lines }
+from .index use { CodeEditor }
+
+extend CodeEditor {
+    --- The mark under text position `p` (null: none). ---
+    define mark_at(self, p: Pos) -> Mark {
+        for x in self.marks {
+            m: Mark = x
+            if m.line != p.line { continue }
+            span := self._mark_span(m)
+            if p.col >= Int(span[0]) and p.col <= Int(span[1]) { return m }
+        }
+        return null
+    }
+
+    ---
+    Put the cursor on the next mark after it (`backward`: the one before),
+    going round; the mark, or null when there are none.
+    ---
+    define next_mark(self, backward: Bool = false) -> Mark {
+        n := self.marks.length()
+        if n == 0 { return null }
+        c := self.cursor
+        pick: Mark = null
+        if backward {
+            i := n - 1
+            while i >= 0 {
+                m: Mark = self.marks[i]
+                if m.line < c.line or (m.line == c.line and Int(self._mark_span(m)[0]) < c.col) {
+                    pick = m
+                    break
+                }
+                i = i - 1
+            }
+            if pick == null { pick = self.marks[n - 1] }
+        } else {
+            for x in self.marks {
+                m: Mark = x
+                if m.line > c.line or (m.line == c.line and Int(self._mark_span(m)[0]) > c.col) {
+                    pick = m
+                    break
+                }
+            }
+            if pick == null { pick = self.marks[0] }
+        }
+        self.move_to(Pos(pick.line, Int(self._mark_span(pick)[0])))
+        return pick
+    }
+
+    // [from, to] columns a mark underlines: the word at its column (at least one character).
+    define _mark_span(self, m: Mark) -> List {
+        if m.line >= self.buffer.line_count() { return [0, 0] }
+        line := self.buffer.line(m.line)
+        n := line.length()
+        a := m.col < n ? m.col : (n > 0 ? n - 1 : 0)
+        if m.end_col > a { return [a, m.end_col < n ? m.end_col : (n > a ? n : a + 1)] }
+        b := a
+        while b < n and _is_word(line[b]) { b = b + 1 }
+        if b == a { b = a + 1 }
+        return [a, b]
+    }
+
+    // After an edit from line `d` that added or took out lines: the marks
+    // below move with their text; those on line `d` go (the next check
+    // puts them back where they belong).
+    define _shift_marks(self, d: Int) -> void {
+        n := self.buffer.line_count()
+        delta := n - self._line_count
+        if self.inlay_hints.length() > 0 and d >= 0 {
+            self.inlay_hints = _shift_lines(self.inlay_hints, d, delta, false)     // (the line typed into: its own gone)
+            self._index_hints()
+        }
+        self._line_count = n
+        if delta == 0 or d < 0 { return }
+        self.spacers = _shift_lines(self.spacers, d, delta, true)
+        self._shift_breakpoints(d, delta)
+        self.line_colors = _shift_lines(self.line_colors, d, delta, false)
+        self.highlights = _shift_lines(self.highlights, d, delta, false)
+        self.line_actions = _shift_lines(self.line_actions, d, delta, true)
+        if self.line_changes.length() > 0 {
+            moved := []
+            for x in self.line_changes {
+                c: List = x
+                ln: Int = c[0]
+                if ln > d {
+                    ln = ln + delta
+                    if ln < d { continue }           // (its line was taken out)
+                } elif ln == d {
+                    continue
+                }
+                moved.append([ln, c[1]])
+            }
+            self.line_changes = moved
+        }
+        if self.marks.length() == 0 { return }
+        kept := []
+        for x in self.marks {
+            m: Mark = x
+            if m.line == d { continue }
+            if m.line > d {
+                m.line = m.line + delta
+                if m.line < d { continue }           // its line was taken out (the last one joins line d)
+            }
+            kept.append(m)
+        }
+        self.marks = kept
+    }
+
+    define _mark_color(self, level: String) -> Int {
+        if level == "warning" { return self._find_color("warning", "#cca700") }
+        if level == "info" or level == "note" { return self._find_color("info", "#3794ff") }
+        return self._find_color("error", "#f14c4c")
+    }
+
+    // A wavy line from x to x + w at y (the bottom of a row).
+    define _squiggle(self, win: window.Window, x: Int, y: Int, w: Int, color: Int) -> void {
+        i := 0
+        while i < w {
+            up := (i / 2) % 2 == 0
+            win.rect(x + i, up ? y - 1 : y, 2, 1, color)
+            i = i + 2
+        }
+    }
+}

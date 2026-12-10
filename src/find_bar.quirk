@@ -1,0 +1,293 @@
+// editor: the find / replace bar over an editor (Ctrl+F, Ctrl+H)
+
+use ui
+use window
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+from .buffer use { Pos }
+from .util use { _max, _MAX_MATCHES }
+from .index use { CodeEditor }
+
+// ===== the find bar =====
+
+---
+The find / replace bar of a `CodeEditor` (Ctrl+F, Ctrl+H), drawn at its
+top right like VS Code's. It has the keys while `active` (a click in the
+text gives them back; Ctrl+F / a click in a field takes them again):
+Enter / Shift+Enter (or F3 / Shift+F3) the next / previous match, Tab
+between the fields, Alt+C match case, Alt+W whole word, Alt+R regex; in the
+replace field Enter replaces one, Ctrl+Alt+Enter all; Escape closes it.
+---
+struct FindBar {
+    editor: CodeEditor
+    is_open: Bool
+    replacing: Bool          // the replace field is shown
+    active: Bool             // it has the keys
+    in_replace: Bool         // ... in the replace field
+    case_sensitive: Bool
+    whole_word: Bool
+    use_regex: Bool
+    find_input: ui.TextInput
+    replace_input: ui.TextInput
+    x: Int
+    y: Int
+    width: Int
+    height: Int
+    _origin: Pos             // where the search started (typing finds from there)
+    _boxes: Map              // button name -> [x, y, w, h], from the last draw
+    _skip: String            // the text an Alt shortcut may also type
+
+    define __init(self, editor: CodeEditor) -> void {
+        self.editor = editor
+        self.is_open = false
+        self.replacing = false
+        self.active = false
+        self.in_replace = false
+        self.case_sensitive = false
+        self.whole_word = false
+        self.use_regex = false
+        self.find_input = ui.TextInput("", placeholder="Find", columns=20)
+        self.replace_input = ui.TextInput("", placeholder="Replace", columns=20)
+        self.x = 0
+        self.y = 0
+        self.width = 0
+        self.height = 0
+        self._origin = Pos(0, 0)
+        self._boxes = {}
+        self._skip = ""
+    }
+
+    --- Show it with the keys in the find field (its text selected); `replace`: with the replace field. ---
+    define open(self, replace: Bool = false) -> void {
+        ed := self.editor
+        if ed.has_selection() and ed.selection_start().line == ed.selection_end().line {
+            self.find_input.text = ed.selected_text()
+        }
+        self.find_input.select_all()
+        self._origin = ed.selection_start()
+        self.is_open = true
+        self.replacing = replace                // (Ctrl+F: find only, as in VS Code)
+        self.active = true
+        self.in_replace = false
+        self._search()
+    }
+
+    --- Hide it; the search stops (its text is kept for next time). ---
+    define close(self) -> void {
+        self.is_open = false
+        self.active = false
+        self.editor.clear_search()
+    }
+
+    // Search again for the find field's text (keeping the options).
+    define _search(self) -> void {
+        self.editor.search(self.find_input.text, case_sensitive=self.case_sensitive, whole_word=self.whole_word, use_regex=self.use_regex)
+    }
+
+    // Typed in the find field: search from where it started.
+    define _retype(self) -> void {
+        self._search()
+        if not self.editor.find_from(self._origin) { self.editor.move_to(self._origin) }
+    }
+
+    define _toggle(self, name: String) -> void {
+        if name == "case" { self.case_sensitive = not self.case_sensitive }
+        if name == "word" { self.whole_word = not self.whole_word }
+        if name == "regex" { self.use_regex = not self.use_regex }
+        self._retype()
+    }
+
+    --- "3 of 12", "No results", "? of 12" (no match selected), or what's wrong with the regex. ---
+    define count_text(self) -> String {
+        ed := self.editor
+        if ed.search_error != "" { return "Invalid regex" }
+        n := ed.matches.length()
+        if self.find_input.text == "" { return "" }
+        if n == 0 { return "No results" }
+        i := ed.match_index()
+        more := n >= _MAX_MATCHES ? "+" : ""
+        return (i >= 0 ? String(i + 1) : "?") + " of " + String(n) + more
+    }
+
+    define _field(self) -> ui.TextInput {
+        return self.in_replace ? self.replace_input : self.find_input
+    }
+
+    --- A key or typed text while it's active; true (it keeps them all). ---
+    define key(self, e: window.Event) -> Bool {
+        ed := self.editor
+        if e.kind == "text" and self._skip != "" {
+            skip := self._skip
+            self._skip = ""
+            if e.text.lower() == skip { return true }
+        }
+        if e.kind == "key_down" {
+            k := e.key
+            ctrl := e.ctrl or e.meta
+            if k == "escape" {
+                self.close()
+                return true
+            }
+            if e.alt and not ctrl and (k == "c" or k == "w" or k == "r") {
+                self._toggle(k == "c" ? "case" : (k == "w" ? "word" : "regex"))
+                self._skip = k
+                return true
+            }
+            if k == "return" or k == "keypad_enter" or k == "enter" or k == "kp_enter" {
+                if self.in_replace {
+                    if ctrl and e.alt { ed.replace_all(self.replace_input.text) } else { ed.replace_next(self.replace_input.text) }
+                } else {
+                    ed.find_next(e.shift)
+                }
+                return true
+            }
+            if k == "f3" {
+                ed.find_next(e.shift)
+                return true
+            }
+            if k == "tab" {
+                if self.replacing {
+                    self.in_replace = not self.in_replace
+                    self._field().select_all()
+                }
+                return true
+            }
+        }
+        field := self._field()
+        before := self.find_input.text
+        field.handle(e)
+        if not self.in_replace and self.find_input.text != before { self._retype() }
+        return true
+    }
+
+    --- True if (px, py) is on the bar. ---
+    define contains(self, px: Int, py: Int) -> Bool {
+        return px >= self.x and py >= self.y and px < self.x + self.width and py < self.y + self.height
+    }
+
+    --- A field is being drag-selected (it keeps the mouse). ---
+    define dragging(self) -> Bool {
+        return self.find_input._dragging or self.replace_input._dragging
+    }
+
+    define _hit(self, name: String, px: Int, py: Int) -> Bool {
+        if not self._boxes.has(name) { return false }
+        b: List = self._boxes[name]
+        return px >= Int(b[0]) and py >= Int(b[1]) and px < Int(b[0]) + Int(b[2]) and py < Int(b[1]) + Int(b[3])
+    }
+
+    --- The mouse on the bar. ---
+    define mouse(self, e: window.Event) -> void {
+        ed := self.editor
+        for f in [self.find_input, self.replace_input] {
+            field: ui.TextInput = f
+            if field == self.replace_input and not self.replacing { continue }
+            if field._dragging or (field.contains(e.x, e.y) and e.kind != "wheel") {
+                if e.kind == "mouse_down" {
+                    self.active = true
+                    self.in_replace = field == self.replace_input
+                }
+                field.handle(e)
+                return
+            }
+        }
+        if e.kind != "mouse_down" or e.button != 1 { return }
+        self.active = true
+        if self._hit("expand", e.x, e.y) {
+            self.replacing = not self.replacing
+            if not self.replacing { self.in_replace = false }
+        } elif self._hit("case", e.x, e.y) {
+            self._toggle("case")
+        } elif self._hit("word", e.x, e.y) {
+            self._toggle("word")
+        } elif self._hit("regex", e.x, e.y) {
+            self._toggle("regex")
+        } elif self._hit("prev", e.x, e.y) {
+            ed.find_next(true)
+        } elif self._hit("next", e.x, e.y) {
+            ed.find_next(false)
+        } elif self._hit("close", e.x, e.y) {
+            self.close()
+        } elif self._hit("one", e.x, e.y) {
+            ed.replace_next(self.replace_input.text)
+        } elif self._hit("all", e.x, e.y) {
+            ed.replace_all(self.replace_input.text)
+        }
+    }
+
+    // A small button: its box remembered, `on` drawn pressed.
+    define _button(self, win: window.Window, t: ui.Theme, name: String, label: String, x: Int, y: Int, w: Int, h: Int, on: Bool = false, enabled: Bool = true) -> void {
+        self._boxes[name] = [x, y, w, h]
+        if on {
+            win.rect(x, y, w, h, ui.mix(t.accent, t.surface, 55))
+            win.rect(x, y, w, h, t.accent, fill=false)
+        }
+        ink := enabled ? t.text : ui.mix(t.text, t.surface, 60)
+        lw := t.text_w(label)
+        win.text(label, x + (w - lw) / 2, y + (h - t.line()) / 2, ink, scale=t.scale, font=t.font)
+    }
+
+    --- Draw it at the top right of the editor. ---
+    define draw(self, win: window.Window, t: ui.Theme) -> void {
+        ed := self.editor
+        cw := t.char_w()
+        lh := t.line()
+        fh := lh + 10                          // a field's height
+        bw := lh + 8                           // a square button
+        pad := 4
+        uni := t.font != null                  // (the built-in font has no arrows)
+        count := self.count_text()
+        count_w := _max(t.text_w("999 of 9999"), t.text_w("No results")) + cw
+        tools := 3 * bw
+        field_w := _max(10 * cw, 26 * cw)
+        self.width = 18 + pad + field_w + pad + count_w + 3 * bw + pad
+        if self.width > ed.width - 8 {
+            field_w = _max(6 * cw, field_w - (self.width - (ed.width - 8)))
+            self.width = 18 + pad + field_w + pad + count_w + 3 * bw + pad
+        }
+        rows := self.replacing ? 2 : 1
+        self.height = pad + rows * fh + (rows - 1) * pad + pad
+        self.x = ed.x + ed.width - self.width - 14
+        if self.x < ed.x { self.x = ed.x }
+        self.y = ed.y
+        x := self.x
+        y := self.y
+        self._boxes = {}
+        win.rect(x + 2, y + 3, self.width, self.height, ui.mix(t.background, window.black(), 55))
+        win.rect(x, y, self.width, self.height, t.surface)
+        win.rect(x, y, self.width, self.height, t.border, fill=false)
+        // ▸ / ▾: the replace field shown or not.
+        self._button(win, t, "expand", uni ? (self.replacing ? "▾" : "▸") : (self.replacing ? "v" : ">"), x + 1, y + pad, 16, self.height - 2 * pad)
+        fx := x + 18 + pad
+        fy := y + pad
+        // The find field, with the three toggles inside its right end.
+        self.find_input.focused = self.active and not self.in_replace and ed.focused
+        self.find_input.measure(t)
+        self.find_input.place(fx, fy, field_w, fh)
+        self.find_input.draw(win, t)
+        if ed.search_error != "" { win.rect(fx, fy, field_w, fh, window.hex("#be1100"), fill=false) }
+        tx := fx + field_w - tools - 2
+        self._button(win, t, "case", "Aa", tx, fy + 2, bw, fh - 4, on=self.case_sensitive)
+        self._button(win, t, "word", "ab", tx + bw, fy + 2, bw, fh - 4, on=self.whole_word)
+        self._button(win, t, "regex", ".*", tx + 2 * bw, fy + 2, bw, fh - 4, on=self.use_regex)
+        cx := fx + field_w + pad
+        ink := count == "No results" or ed.search_error != "" ? window.hex("#f48771") : t.text
+        win.text(count, cx + cw / 2, fy + (fh - lh) / 2, ink, scale=t.scale, font=t.font)
+        bx := cx + count_w
+        some := ed.matches.length() > 0
+        self._button(win, t, "prev", uni ? "↑" : "^", bx, fy, bw, fh, enabled=some)
+        self._button(win, t, "next", uni ? "↓" : "v", bx + bw, fy, bw, fh, enabled=some)
+        self._button(win, t, "close", uni ? "×" : "x", bx + 2 * bw, fy, bw, fh)
+        if self.replacing {
+            ry := fy + fh + pad
+            self.replace_input.focused = self.active and self.in_replace and ed.focused
+            self.replace_input.measure(t)
+            self.replace_input.place(fx, ry, field_w, fh)
+            self.replace_input.draw(win, t)
+            self._button(win, t, "one", "Replace", cx, ry, (count_w + bw) / 2 + cw * 2, fh, enabled=some)
+            ow := (count_w + bw) / 2 + cw * 2
+            self._button(win, t, "all", "All", cx + ow, ry, bx + 3 * bw - cx - ow, fh, enabled=some)
+        }
+    }
+}

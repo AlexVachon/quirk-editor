@@ -1,0 +1,143 @@
+// editor: snippets' bodies read (`$1`, `${2:default}`, `${3|a,b|}`, variables): parse_snippet
+
+from typing.primitives.string use { String }
+from typing.collections.list use { List }
+from typing.collections.map use { Map }
+from .buffer use { Pos }
+from .util use { _is_word }
+
+---
+A snippet body (VS Code's syntax) as [its text, its stops: [index, start
+offset, end offset] each] — `$1`, `${1}`, `${1:default}` (a default with
+its own stops inside), `${1|one,two|}` (the first choice), `$0`;
+`$NAME` / `${NAME}` from `vars` ("" if not there); `\\$`, `\\}`, `\\\\`
+the character itself. A stop's later copies (its index again): plain text.
+---
+define parse_snippet(body: String, vars: Map) -> List {
+    stops := []
+    seen := {}
+    text := _snip_parse(body, 0, body.length(), vars, stops, seen, 0)
+    return [text, stops]
+}
+
+// `body[from..to]` parsed; `base`: its offset in the whole text. Its text.
+define _snip_parse(body: String, from: Int, to: Int, vars: Map, stops: List, seen: Map, base: Int) -> String {
+    out := ""
+    i := from
+    while i < to {
+        c := body[i]
+        if c == "\\" and i + 1 < to and "$}\\".contains(body[i + 1]) {
+            out = out + body[i + 1]
+            i = i + 2
+            continue
+        }
+        if c == "$" and i + 1 < to {
+            n := body[i + 1]
+            if n >= "0" and n <= "9" {
+                j := i + 1
+                while j < to and body[j] >= "0" and body[j] <= "9" { j = j + 1 }
+                idx := Int(body.substring(i + 1, j))
+                _snip_stop(stops, seen, idx, base + out.length(), base + out.length())
+                i = j
+                continue
+            }
+            if n == "{" {
+                close := _snip_close(body, i + 2, to)
+                inner := body.substring(i + 2, close)
+                j := 0
+                while j < inner.length() and inner[j] >= "0" and inner[j] <= "9" { j = j + 1 }
+                if j > 0 {
+                    idx := Int(inner.substring(0, j))
+                    at := base + out.length()
+                    if j < inner.length() and inner[j] == ":" {
+                        dflt := _snip_parse(body, i + 2 + j + 1, close, vars, stops, seen, at)
+                        out = out + dflt
+                    } elif j < inner.length() and inner[j] == "|" {
+                        choices := inner.substring(j + 1, inner.length())
+                        if choices.endswith("|") { choices = choices.substring(0, choices.length() - 1) }
+                        out = out + String(choices.split(",")[0])
+                    }
+                    _snip_stop(stops, seen, idx, at, base + out.length())
+                } else {
+                    name := inner
+                    colon := inner.find(":", 0)
+                    dflt := ""
+                    if colon >= 0 {
+                        name = inner.substring(0, colon)
+                        dflt = inner.substring(colon + 1, inner.length())
+                    }
+                    v := vars.has(name) ? String(vars[name]) : dflt
+                    out = out + v
+                }
+                i = close + 1
+                continue
+            }
+            if _is_word(n) {
+                j := i + 1
+                while j < to and _is_word(body[j]) { j = j + 1 }
+                name := body.substring(i + 1, j)
+                out = out + (vars.has(name) ? String(vars[name]) : "")
+                i = j
+                continue
+            }
+        }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
+// The `}` closing a `${` whose inside starts at `from` (nested ones skipped).
+define _snip_close(body: String, from: Int, to: Int) -> Int {
+    depth := 1
+    i := from
+    while i < to {
+        c := body[i]
+        if c == "\\" {
+            i = i + 2
+            continue
+        }
+        if c == "{" and i > 0 and body[i - 1] == "$" { depth = depth + 1 }
+        if c == "}" {
+            depth = depth - 1
+            if depth == 0 { return i }
+        }
+        i = i + 1
+    }
+    return to
+}
+
+define _snip_stop(stops: List, seen: Map, idx: Int, a: Int, b: Int) -> void {
+    k := String(idx)
+    if seen.has(k) { return }                              // (a later copy: just its text)
+    seen[k] = true
+    stops.append([idx, a, b])
+}
+
+// Offset `off` of the parsed text, in the text as inserted (its later
+// lines `lead` more characters in; a tab `tab` spaces).
+define _shift_offset(parsed: String, off: Int, lead: Int, tab: Int) -> Int {
+    n := 0
+    for i: Int in 0..off {
+        if i >= parsed.length() { break }
+        c := parsed[i]
+        if c == "\n" { n = n + 1 + lead } elif c == "\t" { n = n + tab } else { n = n + 1 }
+    }
+    return n
+}
+
+// Offset `off` of `text` (inserted at `at`) as a position.
+define _offset_pos(text: String, at: Pos, off: Int) -> Pos {
+    line := at.line
+    col := at.col
+    for i: Int in 0..off {
+        if i >= text.length() { break }
+        if text[i] == "\n" {
+            line = line + 1
+            col = 0
+        } else {
+            col = col + 1
+        }
+    }
+    return Pos(line, col)
+}
