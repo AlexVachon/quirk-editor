@@ -26,6 +26,7 @@ from typing.collections.map use { Map }
 from .hover use { CardRow, CardStyle, CHIP_PAD, card_rows, markdown_blocks, inline_pieces }
 from .complete use { CompletionItem, match_score, filter_items, kind_icon }
 from .auto_close use { _auto_close_typed, _auto_close_backspace }
+from .minimap_canvas use { _mm_draw_runs, _mm_new_id }
 
 // ===== positions =====
 
@@ -605,6 +606,8 @@ struct CodeEditor : ui.Widget {
     scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
     minimap: Bool            // the file in small at the right (VS Code's): its colours, where the view is; a click / drag scrolls
     _mm_segs: List           // per line, its minimap runs ([start col, end col, ink]; null: not worked out)
+    _mm_gen: Int             // bumped whenever runs are forgotten (the minimap's canvas: drawn again)
+    _mm_id: Int              // this editor, to the minimaps' canvases (minimap_canvas.quirk)
     bracket_match: Bool      // the bracket at the cursor and its pair boxed
     auto_close_brackets: Bool    // ( [ { typed: their closer put after the cursor (auto_close.quirk)
     auto_close_quotes: Bool  // " ' ` too
@@ -766,6 +769,8 @@ struct CodeEditor : ui.Widget {
         self.scrollbars = true
         self.minimap = false
         self._mm_segs = []
+        self._mm_gen = 0
+        self._mm_id = _mm_new_id()
         self.bracket_match = true
         self.auto_close_brackets = false             // (off unless asked: an IDE turns them on)
         self.auto_close_quotes = false
@@ -854,6 +859,7 @@ struct CodeEditor : ui.Widget {
         self.buffer.take_dirty()                           // (reset below: the first edit redoes from its line, not from the top)
         self.highlighter.reset()
         self._mm_segs = []
+        self._mm_gen = self._mm_gen + 1
         self.line_changes = []
         self.spacers = []
         self.folds = []
@@ -946,6 +952,7 @@ struct CodeEditor : ui.Widget {
     define set_language(self, lang: syntax.Language) -> void {
         self.language = lang
         self._mm_segs = []
+        self._mm_gen = self._mm_gen + 1
         self._blocks_gen = self._blocks_gen + 1           // (another comment mark)
         self.highlighter = syntax.Highlighter(lang)
     }
@@ -954,6 +961,7 @@ struct CodeEditor : ui.Widget {
         self.colors = colors
         self._palette = {}
         self._mm_segs = []                                 // (their inks: the old colours')
+        self._mm_gen = self._mm_gen + 1
     }
 
     // ----- selection -----
@@ -4469,6 +4477,7 @@ struct CodeEditor : ui.Widget {
     define _mm_forget(self, d: Int) -> void {
         f := d < 0 ? 0 : d
         while self._mm_segs.length() > f { self._mm_segs.pop() }
+        self._mm_gen = self._mm_gen + 1
     }
 
     // Line `i`'s runs: [start col, end col, ink] for each piece of text that
@@ -4526,16 +4535,7 @@ struct CodeEditor : ui.Widget {
                 win.rect(bx, by + (i - first) * lh, bw, lh, ink)
             }
         }
-        for i: Int in first..last {
-            y := by + (i - first) * lh
-            if y >= by + bh { break }
-            for x in self._mm_line(i) {
-                sg: List = x
-                a: Int = sg[0]
-                if x0 + a >= bx + bw { break }
-                win.rect(x0 + a, y, Int(sg[1]) - a, lh, Int(sg[2]))
-            }
-        }
+        _mm_draw_runs(self, win, bx, by, bw, bh, first, last, lh)          // (the text: from a canvas, drawn again when it changed)
         // (on it: search matches, problems, the change bars at its edge)
         for x in self.matches {
             f: Found = x

@@ -1,9 +1,9 @@
 name          = "editor"
-version       = "0.29.1"
+version       = "0.30.0"
 description   = "A code editor widget for Quirk's ui: a line buffer with undo, syntax colours, a line-number gutter, selection, the editing keys an editor has."
 license       = "MIT"
 repository    = "github.com/AlexVachon/quirk-editor"
-quirk-version = ">=7.85.0"
+quirk-version = ">=7.120.0"
 
 [deps]
 syntax = "../syntax"

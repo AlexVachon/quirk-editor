@@ -2174,3 +2174,55 @@ define test_auto_close_backspace_surround_undo() -> void {
     test.assert_eq(ed.buffer.line(0), "k())")
     app.close()
 }
+
+// The minimap's text is kept in a canvas (window 1.17.0): what's drawn is
+// the runs, drawn into it again after an edit; more editors than canvases
+// (they're shared): each still drawn right.
+define test_minimap_canvas() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("define f() -> void {\n    x := 1\n}\n", syntax.quirk())
+    ed.minimap = true
+    app := new_app(ed)
+    app.draw()
+    box := ed._mm_box()
+    bx: Int = box[0]
+    by: Int = box[1]
+    rgb := fn(c) { return Int(c) % 16777216 }
+    at := fn(col, line) { return app.win.pixel(bx + 4 + Int(col), by + Int(line) * 2) }
+    plain := rgb(ui.mix(ed._color("background"), ed._color("plain"), 75))
+    test.assert_eq(at(4, 1), plain)                     // ("x" at column 4 of line 1)
+    test.assert_eq(at(0, 1), at(40, 1))                 // (nothing there: the view's box, as further on)
+    // Typed into: drawn again (the run at column 0 now).
+    ed.move_to(P(1, 0))
+    typed(app, "yy ")
+    app.draw()
+    test.assert_eq(at(0, 1), plain)
+    test.assert_eq(at(1, 1), plain)
+    // Another theme: the new colours.
+    ed.set_theme(syntax.light())
+    app.draw()
+    test.assert_eq(at(0, 1), rgb(ui.mix(ed._color("background"), ed._color("plain"), 75)))
+    // More editors than canvases: each drawn right, one after another.
+    eds := []
+    for i: Int in 0..9 {
+        e2 := editor.CodeEditor(" " * i + "z\n", syntax.quirk())
+        e2.minimap = true
+        e2.x = 0
+        e2.y = 0
+        e2.width = 600
+        e2.height = 400
+        eds.append(e2)
+    }
+    for round: Int in 0..2 {
+        for i: Int in 0..9 {
+            e2: editor.CodeEditor = eds[i]
+            app.win.clear(0)
+            e2.draw(app.win, app.theme)
+            b2 := e2._mm_box()
+            ink := rgb(ui.mix(e2._color("background"), e2._color("plain"), 75))
+            test.assert_eq(app.win.pixel(Int(b2[0]) + 4 + i, Int(b2[1])), ink, "editor " + String(i) + " round " + String(round))
+            test.assert_eq(app.win.pixel(Int(b2[0]) + 4 + i + 1, Int(b2[1])), app.win.pixel(Int(b2[0]) + 60, Int(b2[1])))
+        }
+    }
+    app.close()
+}

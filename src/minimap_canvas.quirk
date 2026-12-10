@@ -1,0 +1,110 @@
+// editor: the minimap's text, kept in a canvas (window 1.17.0) — drawn
+// again only when the lines shown, its size or their runs changed, not on
+// every frame (thousands of runs: most of a frame's drawing, before).
+//
+// The canvases are shared by the editors, a few of them (as many as are
+// shown at once): each is lent to the editor that drew with it last, the
+// least lately used one taken over when there are no more — an editor
+// closed leaves nothing behind. A renderer that can't draw into images:
+// the runs drawn straight in the window, as before.
+
+use window
+from typing.collections.list use { List }
+from .index use { CodeEditor }
+
+_MM_CANVASES := 6
+_mm_pool: List = []              // [canvas, owner's _mm_id, what it shows (_mm_key)], the latest used first
+_mm_ids: List = [0]
+_mm_direct: List = [false]       // (the renderer can't: drawn straight in the window)
+
+--- A new editor's id, for the pool. ---
+define _mm_new_id() -> Int {
+    _mm_ids[0] = Int(_mm_ids[0]) + 1
+    return _mm_ids[0]
+}
+
+// What the canvas of `ed`'s minimap shows: the lines, the box's size, the runs' version.
+define _mm_key(ed: CodeEditor, bw: Int, bh: Int, first: Int, last: Int) -> String {
+    return String(first) + " " + String(last) + " " + String(bw) + " " + String(bh) + " " + String(ed._mm_gen)
+}
+
+---
+The text runs of lines `first` .. `last` in the minimap's box (bx, by, bw,
+bh; `lh` a line's height): its canvas drawn there — drawn into again first if what it shows
+changed.
+---
+define _mm_draw_runs(ed: CodeEditor, win: window.Window, bx: Int, by: Int, bw: Int, bh: Int, first: Int, last: Int, lh: Int) -> void {
+    if Bool(_mm_direct[0]) {
+        _mm_runs_into(ed, win, bx, by, bw, bh, first, last, lh)
+        return
+    }
+    key := _mm_key(ed, bw, bh, first, last)
+    at := _mm_find(ed._mm_id)
+    entry: List = null
+    if at >= 0 {
+        entry = _mm_pool[at]
+        _mm_pool.remove_at(at)
+    } elif _mm_pool.length() >= _MM_CANVASES {
+        entry = _mm_pool.pop()                           // (the least lately used: another editor's)
+        entry[2] = ""
+    }
+    c: window.Canvas = entry != null ? entry[0] : null
+    if c != null and (not c.ok() or c.width != bw or c.height != bh or c._win != win._h) {
+        c.free()
+        c = null
+    }
+    if c == null {
+        try {
+            c = win.canvas(bw, bh)
+        } catch (e: Exception) {
+            _mm_direct[0] = true
+            _mm_free_all()
+            _mm_runs_into(ed, win, bx, by, bw, bh, first, last, lh)
+            return
+        }
+        entry = [c, ed._mm_id, ""]
+    }
+    entry[1] = ed._mm_id
+    _mm_pool.insert(0, entry)
+    if String(entry[2]) != key {
+        win.draw_into(c)
+        _mm_runs_into(ed, win, 0, 0, bw, bh, first, last, lh)
+        win.draw_into(null)
+        entry[2] = key
+    }
+    win.image(c, bx, by)
+}
+
+// The runs drawn at (bx, by) — into the canvas (0, 0) or the window.
+define _mm_runs_into(ed: CodeEditor, win: window.Window, bx: Int, by: Int, bw: Int, bh: Int, first: Int, last: Int, lh: Int) -> void {
+    x0 := bx + 4
+    for i: Int in first..last {
+        y := by + (i - first) * lh
+        if y >= by + bh { break }
+        for x in ed._mm_line(i) {
+            sg: List = x
+            a: Int = sg[0]
+            if x0 + a >= bx + bw { break }
+            win.rect(x0 + a, y, Int(sg[1]) - a, lh, Int(sg[2]))
+        }
+    }
+}
+
+define _mm_find(id: Int) -> Int {
+    i := 0
+    while i < _mm_pool.length() {
+        e: List = _mm_pool[i]
+        if Int(e[1]) == id { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+define _mm_free_all() -> void {
+    for x in _mm_pool {
+        e: List = x
+        c: window.Canvas = e[0]
+        c.free()
+    }
+    _mm_pool.clear()
+}
