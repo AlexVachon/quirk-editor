@@ -2036,11 +2036,22 @@ define test_minimap() -> void {
     u2.y = m.y
     u2.button = 1
     app.dispatch(u2)
-    // Edited: the line's runs again.
+    // Edited: the line's runs again — only its: the lines below kept (typing
+    // costs one line, not the file's rest).
+    ed._mm_line(5)
     ed.move_to(P(1, 0))
     typed(app, "yy ")
+    test.assert_true(ed._mm_segs[1] == null)
+    test.assert_true(ed._mm_segs[5] != null)
     ed.draw(app.win, app.theme)
     test.assert_eq(String((ed._mm_line(1)[0] as List)), String([0, 2, ink("plain")]))
+    // A line that now opens a string: the lines below are string, again.
+    typed(app, "\"\"\"")
+    test.assert_true(ed._mm_segs.length() <= 2)
+    test.assert_eq(String((ed._mm_line(2)[0] as List)), String([4, 5, ink("string")]))
+    ed.undo()
+    ed.draw(app.win, app.theme)
+    test.assert_eq(String((ed._mm_line(2)[0] as List)), String([4, 5, ink("plain")]))
     // Narrow: none.
     ed.width = 300
     test.assert_eq(ed._mm_w(), 0)

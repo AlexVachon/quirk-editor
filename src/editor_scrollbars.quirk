@@ -81,6 +81,13 @@ extend CodeEditor {
         self._mm_gen = self._mm_gen + 1
     }
 
+    // Line `i`'s text changed (no line added or removed): its runs again;
+    // the others kept, unless its colours went on past it (a string it opens).
+    define _mm_forget_line(self, i: Int) -> void {
+        if i < self._mm_segs.length() { self._mm_segs[i] = null }
+        self._mm_gen = self._mm_gen + 1
+    }
+
     // Line `i`'s runs: [start col, end col, ink] for each piece of text that
     // isn't spaces (its kind's colour, faded into the background: worked out
     // once, not each frame).

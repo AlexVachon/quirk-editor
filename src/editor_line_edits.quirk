@@ -325,11 +325,19 @@ extend CodeEditor {
     }
 
     define _changed(self) -> void {
-        if not self._kept_shape(self.buffer.take_edit()) { self._blocks_gen = self._blocks_gen + 1 }
+        one := self.buffer.take_edit()                     // (one edit within a line: only that line redone)
+        if not self._kept_shape(one) { self._blocks_gen = self._blocks_gen + 1 }
         d := self.buffer.take_dirty()
         self.last_dirty = d
-        if d >= 0 { self.highlighter.changed(d) }
-        self._mm_forget(d)
+        if one != null and Int(one[0]) == d {
+            lines := self.buffer.lines
+            was := self.highlighter.state_at(lines, d + 1)     // (how it ended before)
+            self.highlighter.line_changed(d)
+            if self.highlighter.state_at(lines, d + 1) == was { self._mm_forget_line(d) } else { self._mm_forget(d) }
+        } else {
+            if d >= 0 { self.highlighter.changed(d) }
+            self._mm_forget(d)
+        }
         if self.search_text != "" { self._find_all() }
         self._fix_folds(d, self.buffer.line_count() - self._line_count)
         self._snippet_edited()
