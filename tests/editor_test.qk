@@ -2237,3 +2237,19 @@ define test_minimap_canvas() -> void {
     }
     app.close()
 }
+
+// open(): a file without an extension takes its language from its #! line.
+define test_open_by_interpreter() -> void {
+    syntax.register(syntax.parse_config("name = \"Shell\"\nextensions = [\".sh\"]\ninterpreters = [\"bash\"]\nline_comment = \"#\"\n"))
+    dir := fs.temp_dir()
+    p := fs.join(dir, "deploy")
+    fs.write_text(p, "#!/usr/bin/env bash\r\necho hi\r\n")
+    ed := editor.CodeEditor()
+    ed.open(p)
+    test.assert_eq(ed.language.name, "Shell")
+    fs.write_text(fs.join(dir, "notes"), "just text\n")
+    ed.open(fs.join(dir, "notes"))
+    test.assert_eq(ed.language.name, "Plain text")
+    fs.remove_tree(dir)
+    syntax.clear()
+}

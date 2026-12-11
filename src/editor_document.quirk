@@ -10,11 +10,15 @@ from .index use { CodeEditor }
 extend CodeEditor {
     // ----- the file -----
 
-    --- Read the file at `path` (its language from its extension). ---
+    --- Read the file at `path` (its language from its extension; none: from its `#!` line). ---
     define open(self, path: String) -> void {
         self.path = path
-        self.set_language(syntax.for_file(path))
-        self.set_text(fs.read_text(path))
+        text := fs.read_text(path)
+        cut := text.find("\n")
+        first := cut >= 0 ? text.substring(0, cut) : text
+        if first.endswith("\r") { first = first.substring(0, first.length() - 1) }
+        self.set_language(syntax.for_file(path, first_line=first))
+        self.set_text(text)
     }
 
     --- Write the text to `path` (default: the file it was opened from). ---
