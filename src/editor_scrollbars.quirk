@@ -78,7 +78,14 @@ extend CodeEditor {
     define _mm_forget(self, d: Int) -> void {
         f := d < 0 ? 0 : d
         while self._mm_segs.length() > f { self._mm_segs.pop() }
+        self._mm_all_changed()
+    }
+
+    // The minimap's canvas to be drawn again, all of it.
+    define _mm_all_changed(self) -> void {
         self._mm_gen = self._mm_gen + 1
+        self._mm_full_gen = self._mm_gen
+        self._mm_changed.clear()
     }
 
     // Line `i`'s text changed (no line added or removed): its runs again;
@@ -86,6 +93,8 @@ extend CodeEditor {
     define _mm_forget_line(self, i: Int) -> void {
         if i < self._mm_segs.length() { self._mm_segs[i] = null }
         self._mm_gen = self._mm_gen + 1
+        self._mm_changed.append([i, self._mm_gen])
+        if self._mm_changed.length() > 64 { self._mm_all_changed() }    // (many: all of it drawn again is as quick)
     }
 
     // Line `i`'s runs: [start col, end col, ink] for each piece of text that

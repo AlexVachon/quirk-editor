@@ -139,6 +139,8 @@ struct CodeEditor : ui.Widget {
     minimap: Bool            // the file in small at the right (VS Code's): its colours, where the view is; a click / drag scrolls
     _mm_segs: List           // per line, its minimap runs ([start col, end col, ink]; null: not worked out)
     _mm_gen: Int             // bumped whenever runs are forgotten (the minimap's canvas: drawn again)
+    _mm_full_gen: Int        // the _mm_gen of the last time all of them were (or lines added or removed)
+    _mm_changed: List        // since then, the lines changed alone: [line, _mm_gen] (their strips drawn again, not the canvas)
     _mm_id: Int              // this editor, to the minimaps' canvases (minimap_canvas.quirk)
     bracket_match: Bool      // the bracket at the cursor and its pair boxed
     auto_close_brackets: Bool    // ( [ { typed: their closer put after the cursor (auto_close.quirk)
@@ -302,6 +304,8 @@ struct CodeEditor : ui.Widget {
         self.minimap = false
         self._mm_segs = []
         self._mm_gen = 0
+        self._mm_full_gen = 0
+        self._mm_changed = []
         self._mm_id = _mm_new_id()
         self.bracket_match = true
         self.auto_close_brackets = false             // (off unless asked: an IDE turns them on)

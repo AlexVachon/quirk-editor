@@ -1,0 +1,95 @@
+// editor 0.31.0: the minimap's canvas drawn a part at a time — it has room
+// for three boxes of lines and draws the ones shown; scrolling draws the
+// lines that came into view, typing the line's strip (erase, window
+// 1.18.0). What it shows must be what drawing all of it again shows.
+// Headless; skipped without SDL2.
+use editor
+use syntax
+use window
+use ui
+use test
+
+define _app(ed: editor.CodeEditor) -> ui.App {
+    app := ui.App("minimap test", 600, 400, headless=true)
+    app.root = ed
+    app.layout()
+    app.focus_on(ed)
+    return app
+}
+
+define _typed(app: ui.App, s: String) -> void {
+    for c in s.split("") {
+        ch: String = c
+        if ch == "" { continue }
+        e := window.Event("text")
+        e.text = ch
+        app.dispatch(e)
+    }
+}
+
+// The minimap's pixels (each line's first 60 columns).
+define _shot(app: ui.App, ed: editor.CodeEditor) -> List {
+    app.draw()
+    b := ed._mm_box()
+    out := []
+    y := Int(b[1])
+    while y < Int(b[1]) + Int(b[3]) {
+        for x in 0..60 { out.append(app.win.pixel(Int(b[0]) + x, y)) }
+        y = y + 2
+    }
+    return out
+}
+
+// Drawn a part at a time, then all of it again: the same pixels.
+define _same_as_redrawn(app: ui.App, ed: editor.CodeEditor, what: String) -> void {
+    got := _shot(app, ed)
+    ed._mm_all_changed()
+    want := _shot(app, ed)
+    test.assert_eq(got.length(), want.length())
+    bad := -1
+    for i in 0..got.length() {
+        if bad < 0 and got[i] != want[i] { bad = i }
+    }
+    test.assert_eq(bad, -1, what + ": the first pixel that differs (row " + String(bad / 60) + ")")
+}
+
+define test_minimap_drawn_in_parts_is_drawn_right() -> void {
+    if not window.available() { return }
+    text := ""
+    for i in 0..2000 { text = text + (i % 7 == 0 ? "" : " " * (i % 5) + "x := " + String(i) + " + y" * (i % 4)) + "\n" }
+    ed := editor.CodeEditor(text, syntax.quirk())
+    ed.minimap = true
+    app := _app(ed)
+    _shot(app, ed)
+    // Scrolling down, then back: lines drawn as they come into view.
+    for i in 0..30 {
+        ed.scroll_by(7)
+        app.draw()
+    }
+    _same_as_redrawn(app, ed, "scrolled down")
+    for i in 0..30 {
+        ed.scroll_by(-5)
+        app.draw()
+    }
+    _same_as_redrawn(app, ed, "scrolled back")
+    // A jump far away (drawn from scratch there), then typing on two lines.
+    ed.scroll_by(1200)
+    app.draw()
+    top := ed._line_of_row(ed.top)
+    ed.move_to(editor.Pos(top + 3, 0))
+    _typed(app, "abc ")
+    app.draw()
+    ed.move_to(editor.Pos(top + 9, 2))
+    _typed(app, "zz")
+
+    _same_as_redrawn(app, ed, "typed")
+    test.assert_eq(ed._mm_changed.length(), 0)          // (all drawn again by the check: none left)
+    // Typing doesn't draw all of it again (only its line's strip).
+    _typed(app, "q")
+    test.assert_eq(ed._mm_changed.length(), 1)
+    _same_as_redrawn(app, ed, "typed once more")
+    // A line added (Enter): drawn again from where it's added.
+    _typed(app, "\n")
+    _same_as_redrawn(app, ed, "a line added")
+    app.close()
+}

@@ -49,7 +49,7 @@ extend CodeEditor {
         self.buffer.take_dirty()                           // (reset below: the first edit redoes from its line, not from the top)
         self.highlighter.reset()
         self._mm_segs = []
-        self._mm_gen = self._mm_gen + 1
+        self._mm_all_changed()
         self.line_changes = []
         self.spacers = []
         self.folds = []
@@ -142,7 +142,7 @@ extend CodeEditor {
     define set_language(self, lang: syntax.Language) -> void {
         self.language = lang
         self._mm_segs = []
-        self._mm_gen = self._mm_gen + 1
+        self._mm_all_changed()
         self._blocks_gen = self._blocks_gen + 1           // (another comment mark)
         self.highlighter = syntax.Highlighter(lang)
     }
@@ -151,7 +151,7 @@ extend CodeEditor {
         self.colors = colors
         self._palette = {}
         self._mm_segs = []                                 // (their inks: the old colours')
-        self._mm_gen = self._mm_gen + 1
+        self._mm_all_changed()
     }
 
     // ----- selection -----
