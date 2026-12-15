@@ -1,0 +1,137 @@
+// The gutter: change bars, line numbers and whitespace, breakpoints and the stopped line, the lightbulb.
+use editor
+use syntax
+use window
+use ui
+use test
+use fs
+from .helpers use { P, new_app }
+
+// The gutter's change bars: sorted, moved with the lines below an edit,
+// gone on the edited line (till given again), drawn; set_text clears them.
+define test_line_changes() -> void {
+    ed := editor.CodeEditor("a\nb\nc\nd\n")
+    ed.set_line_changes([[3, "added"], [1, "modified"], [2, "deleted"]])
+    test.assert_eq(ed.line_changes, [[1, "modified"], [2, "deleted"], [3, "added"]])
+    ed.move_to(P(0, 0))
+    ed.insert("z\n")
+    test.assert_eq(ed.line_changes, [[2, "modified"], [3, "deleted"], [4, "added"]])
+    ed.select(P(3, 0), P(4, 0))
+    ed.delete_selection()
+    test.assert_eq(ed.line_changes, [[2, "modified"], [3, "added"]])
+    if window.available() {
+        app := new_app(ed)
+        app.draw()
+        app.close()
+    }
+    ed.set_text("x\n")
+    test.assert_eq(ed.line_changes, [])
+}
+
+// Line numbers off: a narrower gutter, no numbers; whitespace drawn as
+// dots ("all"), only the line's end ("trailing"), none ("none").
+define test_line_numbers_and_whitespace() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a b  \nx\n")
+    app := new_app(ed)
+    lh := ed._line_h()
+    cw := ed._char_w()
+    wide := ed._gutter_w()
+    ed.line_numbers = false
+    test.assert_true(ed._gutter_w() < wide)
+    ed.line_numbers = true
+    bg := ed._color("background") % 16777216
+    // The dot of the space at col 1 (between words) and col 3 (trailing).
+    tx := ed.x + ed._gutter_w() + 4
+    cy := ed.y + lh / 2
+    dot := fn(col) {
+        x0 := tx + ed._col_x(col)
+        found := false
+        for yy: Int in (cy - 2)..(cy + 3) {
+            for xx: Int in (x0)..(x0 + cw) {
+                if app.win.pixel(xx, yy) != bg and not found { found = true }
+            }
+        }
+        return found
+    }
+    ed.move_to(P(1, 0))                                       // (the current line's colour elsewhere)
+    ed.whitespace = "none"
+    app.draw()
+    test.assert_false(Bool(dot(1)) or Bool(dot(3)))
+    ed.whitespace = "all"
+    app.draw()
+    test.assert_true(Bool(dot(1)) and Bool(dot(3)))
+    ed.whitespace = "trailing"
+    app.draw()
+    test.assert_true(not Bool(dot(1)) and Bool(dot(3)))
+    ed.whitespace = "boundary"
+    app.draw()
+    test.assert_true(not Bool(dot(1)) and Bool(dot(3)))
+    app.close()
+}
+
+// Breakpoints: red dots at the gutter's left (a click there: on_breakpoint),
+// moved with the lines; the paused line's band and arrow.
+define test_breakpoints_and_stopped_line() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\nb\nc\nd\ne\n")
+    app := new_app(ed)
+    lh := ed._line_h()
+    test.assert_true(ed.toggle_breakpoint(3))
+    test.assert_true(ed.toggle_breakpoint(1))
+    test.assert_eq(ed.breakpoints, [1, 3])
+    test.assert_false(ed.toggle_breakpoint(1))
+    test.assert_eq(ed.breakpoints, [3])
+    // Two lines added above: on line 5 now.
+    ed.move_to(P(0, 0))
+    ed.insert("x\ny\n")
+    test.assert_eq(ed.breakpoints, [5])
+    // A click at the gutter's left edge: the hook, with its line.
+    got := []
+    ed.on_breakpoint = fn(e, line) { got.append(line) }
+    ev := window.Event("mouse_down")
+    ev.button = 1
+    ev.clicks = 1
+    ev.x = ed.x + 4
+    ev.y = ed.y + 2 * lh + lh / 2
+    app.dispatch(ev)
+    test.assert_eq(got, [2])
+    // Drawn: the dot red, the paused line's band.
+    ed.set_stopped(4)
+    app.draw()
+    red := window.hex("#e51400") % 16777216
+    cx := ed.x + Int(Double(ed._char_w()) * 0.9)
+    test.assert_eq(app.win.pixel(cx, ed.y + 5 * lh + lh / 2), red)
+    test.assert_eq(app.win.pixel(ed.x + ed.width - ed._sb_w() - 4, ed.y + 4 * lh + lh / 2), window.hex("#4b4b18") % 16777216)
+    ed.set_stopped(-1)
+    app.close()
+}
+
+// The lightbulb: drawn in its line's gutter (the fold column); a click on
+// it calls on_lightbulb (not a fold).
+define test_lightbulb() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("struct S {\n    a: Int\n}\nx := 1\n", syntax.quirk())
+    app := new_app(ed)
+    lh := ed._line_h()
+    got := []
+    ed.on_lightbulb = fn(e, line) { got.append(line) }
+    ed.lightbulb_line = 0
+    app.draw()
+    cx := ed.x + ed._gutter_w() - ed._fold_w() / 2 - 4
+    yellow := window.hex("#ffcc00") % 16777216
+    found := false
+    for yy: Int in (ed.y)..(ed.y + lh) {
+        if app.win.pixel(cx, yy) == yellow { found = true }
+    }
+    test.assert_true(found)
+    e := window.Event("mouse_down")
+    e.button = 1
+    e.clicks = 1
+    e.x = cx
+    e.y = ed.y + lh / 2
+    app.dispatch(e)
+    test.assert_eq(got, [0])
+    test.assert_false(ed.folded_at(0))
+    app.close()
+}

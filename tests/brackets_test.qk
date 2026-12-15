@@ -1,0 +1,193 @@
+// Brackets: the pair at the cursor, the word's other uses; auto-closing brackets and quotes.
+use editor
+use syntax
+use window
+use ui
+use test
+use fs
+from .helpers use { P, new_app, key, typed }
+
+// The bracket at the cursor and its pair (strings' and comments' brackets
+// not counted); the word at the cursor's other uses, or a server's, shaded.
+define test_brackets_and_occurrences() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("define f(a: Int) -> Int {\n    s := \"(\"  // )\n    return g(a) + a\n}\n", syntax.quirk())
+    app := new_app(ed)
+    ed.move_to(P(0, 24))                                       // (after "{": the one before the cursor)
+    test.assert_eq(String(ed.matching_bracket()), String([P(0, 24), P(3, 0)]))
+    ed.move_to(P(0, 8))                                        // (on "(")
+    test.assert_eq(String(ed.matching_bracket()), String([P(0, 8), P(0, 15)]))
+    ed.move_to(P(2, 12))                                       // (on g's "(": the string's "(" and the comment's ")" skipped)
+    test.assert_eq(String(ed.matching_bracket()), String([P(2, 12), P(2, 14)]))
+    ed.move_to(P(1, 4))
+    test.assert_true(ed.matching_bracket() == null)
+    // Word uses: "a" is too short; "return": one use (none shaded); a server's set: those.
+    ed.word_occurrences = true
+    ed.move_to(P(2, 6))
+    test.assert_eq(ed._occurrences_now(0, 3).length(), 0)
+    ed.set_text("x := count + 1\ncount = count * 2\n")
+    ed.move_to(P(1, 2))
+    test.assert_eq(String(ed._occurrences_now(0, 1)), String([[0, 5, 10], [1, 0, 5], [1, 8, 13]]))
+    ed.set_occurrences([[1, 0, 5]])
+    test.assert_eq(String(ed._occurrences_now(0, 1)), String([[1, 0, 5]]))
+    ed.select(P(1, 0), P(1, 3))
+    test.assert_eq(ed._occurrences_now(0, 1).length(), 0)       // (text selected: none)
+    app.draw()
+    app.close()
+}
+
+// ───── auto-closing brackets and quotes ─────
+
+define auto_editor(text: String) -> editor.CodeEditor {
+    ed := editor.CodeEditor(text, syntax.quirk())
+    ed.auto_close_brackets = true
+    ed.auto_close_quotes = true
+    ed.auto_surround = true
+    return ed
+}
+
+define test_auto_close_pairs_and_overtype() -> void {
+    if not window.available() { return }
+    ed := auto_editor("")
+    app := new_app(ed)
+    typed(app, "f(")
+    test.assert_eq(ed.text(), "f()")
+    test.assert_eq(String(ed.cursor), "1:3")
+    typed(app, "[1, {")
+    test.assert_eq(ed.text(), "f([1, {}])")
+    typed(app, "}])")                                          // each closer it put: stepped over
+    test.assert_eq(ed.text(), "f([1, {}])")
+    test.assert_eq(String(ed.cursor), "1:11")
+    typed(app, ")")                                            // none put there: typed
+    test.assert_eq(ed.text(), "f([1, {}]))")
+    // Quotes: a pair, stepped over; not after a letter (don't).
+    ed.set_text("")
+    typed(app, "x := \"hi\" + don't")
+    test.assert_eq(ed.text(), "x := \"hi\" + don't")
+    // Not before a word: `(` in front of `bar` is just `(`.
+    ed.set_text("bar")
+    ed.move_to(P(0, 0))
+    typed(app, "(")
+    test.assert_eq(ed.text(), "(bar")
+    // Not inside a string or a comment.
+    ed.set_text("s := \"a  b\"  // c ")
+    ed.move_to(P(0, 7))
+    typed(app, "(")
+    test.assert_eq(ed.text(), "s := \"a(  b\"  // c ")
+    ed.move_to(P(0, ed.buffer.line(0).length()))
+    typed(app, "[")
+    test.assert_eq(ed.text(), "s := \"a(  b\"  // c [")
+    // Off: just the character.
+    ed.auto_close_brackets = false
+    ed.set_text("")
+    typed(app, "(")
+    test.assert_eq(ed.text(), "(")
+    app.close()
+}
+
+define test_auto_close_backspace_surround_undo() -> void {
+    if not window.available() { return }
+    ed := auto_editor("")
+    app := new_app(ed)
+    typed(app, "g(")
+    key(app, "backspace")                                       // the empty pair it put: both go
+    test.assert_eq(ed.text(), "g")
+    ed.set_text("h()")                                          // a pair typed by hand: one character
+    ed.move_to(P(0, 2))
+    key(app, "backspace")
+    test.assert_eq(ed.text(), "h)")
+    // A selection, an opener typed: inside the pair, still selected.
+    ed.set_text("a value here")
+    ed.select(P(0, 2), P(0, 7))
+    typed(app, "(")
+    test.assert_eq(ed.text(), "a (value) here")
+    test.assert_eq(ed.selected_text(), "value")
+    typed(app, "\"")
+    test.assert_eq(ed.text(), "a (\"value\") here")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.text(), "a (value) here")                 // one undo step each
+    // Enter between the pair it put: the closer on its own line.
+    ed.set_text("")
+    typed(app, "if x {")
+    key(app, "return")
+    test.assert_eq(ed.text(), "if x {\n    \n}")
+    // Leaving the line forgets its closers: no step-over there later.
+    ed.set_text("k\nnext")
+    ed.move_to(P(0, 1))
+    typed(app, "(")
+    test.assert_eq(ed.buffer.line(0), "k()")
+    ed.move_to(P(1, 4))
+    typed(app, "!")
+    ed.move_to(P(0, 2))
+    typed(app, ")")
+    test.assert_eq(ed.buffer.line(0), "k())")
+    app.close()
+}
+
+// The minimap's text is kept in a canvas (window 1.17.0): what's drawn is
+// the runs, drawn into it again after an edit; more editors than canvases
+// (they're shared): each still drawn right.
+define test_minimap_canvas() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("define f() -> void {\n    x := 1\n}\n", syntax.quirk())
+    ed.minimap = true
+    app := new_app(ed)
+    app.draw()
+    box := ed._mm_box()
+    bx: Int = box[0]
+    by: Int = box[1]
+    rgb := fn(c) { return Int(c) % 16777216 }
+    at := fn(col, line) { return app.win.pixel(bx + 4 + Int(col), by + Int(line) * 2) }
+    plain := rgb(ui.mix(ed._color("background"), ed._color("plain"), 75))
+    test.assert_eq(at(4, 1), plain)                     // ("x" at column 4 of line 1)
+    test.assert_eq(at(0, 1), at(40, 1))                 // (nothing there: the view's box, as further on)
+    // Typed into: drawn again (the run at column 0 now).
+    ed.move_to(P(1, 0))
+    typed(app, "yy ")
+    app.draw()
+    test.assert_eq(at(0, 1), plain)
+    test.assert_eq(at(1, 1), plain)
+    // Another theme: the new colours.
+    ed.set_theme(syntax.light())
+    app.draw()
+    test.assert_eq(at(0, 1), rgb(ui.mix(ed._color("background"), ed._color("plain"), 75)))
+    // More editors than canvases: each drawn right, one after another.
+    eds := []
+    for i: Int in 0..9 {
+        e2 := editor.CodeEditor(" " * i + "z\n", syntax.quirk())
+        e2.minimap = true
+        e2.x = 0
+        e2.y = 0
+        e2.width = 600
+        e2.height = 400
+        eds.append(e2)
+    }
+    for round: Int in 0..2 {
+        for i: Int in 0..9 {
+            e2: editor.CodeEditor = eds[i]
+            app.win.clear(0)
+            e2.draw(app.win, app.theme)
+            b2 := e2._mm_box()
+            ink := rgb(ui.mix(e2._color("background"), e2._color("plain"), 75))
+            test.assert_eq(app.win.pixel(Int(b2[0]) + 4 + i, Int(b2[1])), ink, "editor " + String(i) + " round " + String(round))
+            test.assert_eq(app.win.pixel(Int(b2[0]) + 4 + i + 1, Int(b2[1])), app.win.pixel(Int(b2[0]) + 60, Int(b2[1])))
+        }
+    }
+    app.close()
+}
+
+// open(): a file without an extension takes its language from its #! line.
+define test_open_by_interpreter() -> void {
+    syntax.register(syntax.parse_config("name = \"Shell\"\nextensions = [\".sh\"]\ninterpreters = [\"bash\"]\nline_comment = \"#\"\n"))
+    dir := fs.temp_dir()
+    p := fs.join(dir, "deploy")
+    fs.write_text(p, "#!/usr/bin/env bash\r\necho hi\r\n")
+    ed := editor.CodeEditor()
+    ed.open(p)
+    test.assert_eq(ed.language.name, "Shell")
+    fs.write_text(fs.join(dir, "notes"), "just text\n")
+    ed.open(fs.join(dir, "notes"))
+    test.assert_eq(ed.language.name, "Plain text")
+    fs.remove_tree(dir)
+    syntax.clear()
+}

@@ -1,0 +1,65 @@
+// What the editor tests share: a position, a headless app around an
+// editor, keys and text typed, the mouse over a character, what rows show,
+// text typed through the completion.
+use editor
+use syntax
+use window
+use ui
+use test
+use fs
+
+define P(line: Int, col: Int) -> editor.Pos {
+    return editor.Pos(line, col)
+}
+
+define new_app(ed: editor.CodeEditor) -> ui.App {
+    app := ui.App("editor test", 600, 400, headless=true)
+    app.root = ed
+    app.layout()
+    app.focus_on(ed)
+    return app
+}
+
+define key(app: ui.App, k: String, shift: Bool = false, ctrl: Bool = false, alt: Bool = false) -> void {
+    e := window.Event("key_down")
+    e.key = k
+    e.shift = shift
+    e.ctrl = ctrl
+    e.alt = alt
+    app.dispatch(e)
+}
+
+define typed(app: ui.App, s: String) -> void {
+    for c in s.split("") {
+        ch: String = c
+        if ch == "" { continue }
+        e := window.Event("text")
+        e.text = ch
+        app.dispatch(e)
+    }
+}
+
+// The mouse at (line, col) of the editor (the middle of that character).
+define mouse_over(app: ui.App, ed: editor.CodeEditor, line: Int, col: Int) -> void {
+    e := window.Event("mouse_move")
+    e.x = ed.x + ed._gutter_w() + 4 + col * ed._char_w() + ed._char_w() / 2
+    e.y = ed.y + (line - ed.top) * ed._line_h() + ed._line_h() / 2
+    app.dispatch(e)
+}
+
+define row_texts(rows: List) -> List {
+    out := []
+    for r in rows {
+        row: editor.CardRow = r
+        out.append(row.kind == "text" or row.kind == "code" ? row.text() : row.kind)
+    }
+    return out
+}
+
+define type_text(ed: editor.CodeEditor, s: String) -> void {
+    for i: Int in 0..s.length() {
+        e := window.Event("text")
+        e.text = s[i]
+        ed.handle(e)
+    }
+}

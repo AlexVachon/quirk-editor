@@ -1,0 +1,209 @@
+// The peek, links after a line (line actions), the minimap, inlay hints.
+use editor
+use syntax
+use window
+use ui
+use test
+use fs
+from .helpers use { P, new_app, key, typed }
+
+// ───── the peek ─────
+
+define test_change_click_and_peek() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\nb\nc\n")
+    app := new_app(ed)
+    ed.set_line_changes([[1, "modified"]])
+    clicked := []
+    ed.on_change_click = fn(e, line) { clicked.append(line) }
+    app.draw()
+    d := window.Event("mouse_down")
+    d.button = 1
+    d.x = ed.x + ed._gutter_w() - 3
+    d.y = ed.screen_y(editor.Pos(1, 0)) + 2
+    app.dispatch(d)
+    test.assert_eq(clicked, [1])
+    picked := []
+    ed.show_peek(1, "a.txt", [["b", "deleted"], ["B", "added"]], ["Stage", "Close"], fn(a) { picked.append(a) })
+    app.draw()
+    test.assert_eq(ed._peek_box.length(), 4)
+    h: List = ed._peek_hits[1]                               // (laid out from the right)
+    test.assert_eq(String(h[2]), "Stage")
+    c := window.Event("mouse_down")
+    c.button = 1
+    c.x = Int(h[0]) + 2
+    c.y = Int(ed._peek_box[1]) + 4
+    app.dispatch(c)
+    test.assert_eq(picked, ["Stage"])
+    test.assert_eq(String(ed.cursor), "1:1")                 // (the click was the peek's, not the text's)
+    key(app, "escape")
+    test.assert_false(ed.peek_shown())
+    ed.show_peek(1, "a.txt", [], [], null)
+    ed.move_to(editor.Pos(0, 1))
+    typed(app, "x")                                          // (an edit closes it)
+    test.assert_false(ed.peek_shown())
+}
+
+// Links after a line's text (set_line_actions): drawn there, the hand over
+// one, a click calls on_line_action with its line and label; they move
+// with the text; a click beside them is the text's.
+define test_line_actions() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a\n<<<<<<< HEAD\nb\n", syntax.quirk())
+    app := new_app(ed)
+    got := []
+    ed.on_line_action = fn(x, line, label) { got.append(String(line) + ":" + String(label)) }
+    ed.set_line_actions([[1, ["One", "Two"]]])
+    ed.draw(app.win, app.theme)
+    test.assert_eq(ed._action_boxes.length(), 2)
+    two: List = ed._action_boxes[1]
+    one: List = ed._action_boxes[0]
+    test.assert_true(Int(two[0]) > Int(one[1]))                       // (side by side, after the text)
+    test.assert_true(Int(one[0]) > ed.screen_x(1, 12))
+    test.assert_eq(ed.pointer_at(Int(two[0]) + 1, Int(two[2]) + 1), "hand")
+    d := window.Event("mouse_down")
+    d.x = Int(two[0]) + 1
+    d.y = Int(two[2]) + 1
+    d.button = 1
+    d.clicks = 1
+    app.dispatch(d)
+    test.assert_eq(got, ["1:Two"])
+    ed.move_to(P(0, 0))
+    key(app, "return")                                                // a line above: they move down
+    test.assert_eq(Int((ed.line_actions[0] as List)[0]), 2)
+    ed.draw(app.win, app.theme)
+    b: List = ed._action_boxes[0]
+    test.assert_eq(Int(b[3]), 2)
+    d2 := window.Event("mouse_down")
+    d2.x = ed.screen_x(0, 0) + 1
+    d2.y = Int(b[2]) + 1
+    d2.button = 1
+    d2.clicks = 1
+    app.dispatch(d2)                                                  // (on the text: the cursor there)
+    test.assert_eq(got.length(), 1)
+    test.assert_eq(ed.cursor.line, 2)
+    ed.set_line_actions([])
+    ed.draw(app.win, app.theme)
+    test.assert_eq(ed._action_boxes.length(), 0)
+    app.close()
+}
+
+// The minimap: off by default; on, it takes its width from the text's (not
+// in a narrow editor); its runs are the text's; a click beside the view's
+// box moves the view there, the box dragged scrolls; edits redo the runs.
+define test_minimap() -> void {
+    if not window.available() { return }
+    lines := []
+    for i: Int in 0..600 { lines.append(i % 10 == 0 ? "define f" + String(i) + "() -> void {" : "    x := " + String(i)) }
+    ed := editor.CodeEditor("\n".join(lines), syntax.quirk())
+    app := new_app(ed)
+    test.assert_eq(ed._mm_w(), 0)
+    cols := ed._wrap_cols()
+    ed.minimap = true
+    test.assert_true(ed._mm_w() > 0)
+    test.assert_true(ed._wrap_cols() < cols)                          // (the text's room is less)
+    ed.draw(app.win, app.theme)
+    runs := ed._mm_line(1)
+    // (each run's ink: its kind's colour faded into the background, worked out once)
+    ink := fn(kind) { return ui.mix(ed._color("background"), ed._color(String(kind)), 75) }
+    test.assert_eq(String(runs), String([[4, 5, ink("plain")], [6, 8, ink("operator")], [9, 10, ink("number")]]))
+    // Another theme: the runs' inks are the new colours.
+    ed.set_theme(syntax.light())
+    ed.draw(app.win, app.theme)
+    test.assert_eq(String(ed._mm_line(1)), String([[4, 5, ink("plain")], [6, 8, ink("operator")], [9, 10, ink("number")]]))
+    // A click low on it: the view there (that line in its middle).
+    box := ed._mm_box()
+    test.assert_eq(ed.pointer_at(Int(box[0]) + 5, Int(box[1]) + 5), "arrow")
+    d := window.Event("mouse_down")
+    d.x = Int(box[0]) + 10
+    d.y = Int(box[1]) + Int(box[3]) - 10
+    d.button = 1
+    d.clicks = 1
+    app.dispatch(d)
+    u := window.Event("mouse_up")
+    u.x = d.x
+    u.y = d.y
+    u.button = 1
+    app.dispatch(u)
+    test.assert_true(ed.top > 150 and ed.top < 200)                    // (it shows ~200 of the 600 lines: the one clicked, ~195, centred)
+    test.assert_eq(ed.cursor.line, 0)                                 // (the cursor stays: only the view moves)
+    // The view's box dragged up to the top: back to the start.
+    fr := ed._mm_frame()
+    sy := Int(box[1]) + (Int(fr[1]) - Int(fr[0])) * 2 + 2
+    d2 := window.Event("mouse_down")
+    d2.x = Int(box[0]) + 10
+    d2.y = sy
+    d2.button = 1
+    d2.clicks = 1
+    app.dispatch(d2)
+    m := window.Event("mouse_move")
+    m.x = d2.x
+    m.y = Int(box[1]) - 50
+    app.dispatch(m)
+    test.assert_eq(ed.top, 0)
+    u2 := window.Event("mouse_up")
+    u2.x = m.x
+    u2.y = m.y
+    u2.button = 1
+    app.dispatch(u2)
+    // Edited: the line's runs again — only its: the lines below kept (typing
+    // costs one line, not the file's rest).
+    ed._mm_line(5)
+    ed.move_to(P(1, 0))
+    typed(app, "yy ")
+    test.assert_true(ed._mm_segs[1] == null)
+    test.assert_true(ed._mm_segs[5] != null)
+    ed.draw(app.win, app.theme)
+    test.assert_eq(String((ed._mm_line(1)[0] as List)), String([0, 2, ink("plain")]))
+    // A line that now opens a string: the lines below are string, again.
+    typed(app, "\"\"\"")
+    test.assert_true(ed._mm_segs.length() <= 2)
+    test.assert_eq(String((ed._mm_line(2)[0] as List)), String([4, 5, ink("string")]))
+    ed.undo()
+    ed.draw(app.win, app.theme)
+    test.assert_eq(String((ed._mm_line(2)[0] as List)), String([4, 5, ink("plain")]))
+    // Narrow: none.
+    ed.width = 300
+    test.assert_eq(ed._mm_w(), 0)
+    app.close()
+}
+
+// Inlay hints: the text after one moved right by its label, the cursor at
+// its column before it; a click on it puts the cursor there; a line typed
+// into loses its own, the ones below move with the lines.
+define test_inlay_hints() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("total := 1\nlabel := \"x\"\nfor i in xs {\n", syntax.quirk())
+    app := new_app(ed)
+    ed.set_inlay_hints([[1, 5, ": String"], [0, 5, ": Int"]])
+    test.assert_eq(String(ed.inlay_hints), String([[0, 5, ": Int"], [1, 5, ": String"]]))
+    cw := ed._char_w()
+    plain := ed.screen_x(2, 6)                                         // (a line with none)
+    test.assert_eq(ed.screen_x(0, 6) - ed.screen_x(0, 5, end=true), 6 * cw)     // (": Int" then the space)
+    test.assert_eq(ed.screen_x(0, 4), ed.screen_x(2, 4))              // (before it: where it would be)
+    test.assert_eq(ed.screen_x(0, 6), plain + 5 * cw)
+    ed.move_to(P(0, 5))
+    ed.draw(app.win, app.theme)
+    // A click on the hint: the cursor at its column; one after it: the text's column.
+    d := window.Event("mouse_down")
+    d.x = ed.screen_x(0, 5, end=true) + 2 * cw
+    d.y = ed.screen_y(P(0, 0)) + 3
+    d.button = 1
+    d.clicks = 1
+    app.dispatch(d)
+    test.assert_eq(String(ed.cursor), "1:6")                            // (Pos prints 1-based: line 0, col 5)
+    d.x = ed.screen_x(0, 7) + 2
+    app.dispatch(d)
+    test.assert_eq(String(ed.cursor), "1:8")
+    // Typed into line 0: its hint gone (line 1's kept); a line above line 1: it moves down.
+    typed(app, "z")
+    test.assert_eq(String(ed.inlay_hints), String([[1, 5, ": String"]]))
+    ed.move_to(P(0, ed.buffer.line(0).length()))
+    key(app, "return")                                                 // (a line after line 0: line 1's moves down)
+    test.assert_eq(String(ed.inlay_hints), String([[2, 5, ": String"]]))
+    // A hint inside a token: the token drawn in two, around it.
+    ed.set_inlay_hints([[3, 2, "<h>"]])
+    ed.draw(app.win, app.theme)
+    test.assert_eq(ed.screen_x(3, 3) - ed.screen_x(3, 2, end=true), 4 * cw)
+    app.close()
+}

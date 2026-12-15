@@ -1,0 +1,147 @@
+// Sticky scroll, scrollbars, move_to(center=true).
+use editor
+use syntax
+use window
+use ui
+use test
+use fs
+from .helpers use { new_app }
+
+// Sticky scroll: the blocks the top line is in, their first lines pinned
+// (outermost first; comments not); a pinned one clicked: the cursor there.
+define test_sticky_scroll() -> void {
+    if not window.available() { return }
+    text := "// top comment\n// more\nstruct S {\n"
+    for i: Int in 0..20 { text = text + "    a" + String(i) + ": Int\n" }
+    text = text + "    define f(self) -> void {\n"
+    for i: Int in 0..30 { text = text + "        print(" + String(i) + ")\n" }
+    text = text + "    }\n}\n"
+    for i: Int in 0..30 { text = text + "x" + String(i) + " := 1\n" }
+    ed := editor.CodeEditor(text, syntax.quirk())
+    app := new_app(ed)
+    ed.sticky = true
+    lh := ed._line_h()
+    test.assert_eq(ed.sticky_lines(), [])                    // (the top: nothing above)
+    ed.top = 10                                              // (in S's fields)
+    test.assert_eq(ed.sticky_lines(), [2])
+    ed.top = 30                                              // (in f)
+    test.assert_eq(ed.sticky_lines(), [2, 23])
+    ed.top = 60                                              // (past both)
+    test.assert_eq(ed.sticky_lines(), [])
+    // Drawn over the top rows; the second clicked: f's line.
+    ed.top = 30
+    app.draw()
+    test.assert_eq(ed._sticky, [2, 23])
+    e := window.Event("mouse_down")
+    e.button = 1
+    e.clicks = 1
+    e.x = ed.x + ed._gutter_w() + 20
+    e.y = ed.y + lh + lh / 2
+    app.dispatch(e)
+    test.assert_eq(ed.cursor.line, 23)
+    test.assert_eq(ed.row_of(23) - ed.top, 1)                // (where its pinned row was)
+    // The find bar stays over the pinned lines (it was drawn under them: gone as it scrolled).
+    ed.top = 30
+    ed.open_find(false)
+    app.draw()
+    fb := ed.find_bar
+    test.assert_eq(app.win.pixel(fb.x + fb.width / 2, fb.y + 2), app.theme.surface % 16777216)
+    ed.close_find()
+    ed.sticky = false
+    test.assert_eq(ed.sticky_lines(), [])
+    app.close()
+}
+
+// Scrollbars: a tall text gets a vertical bar (a press below the thumb:
+// there; the thumb dragged), a wide one a horizontal bar; none when it
+// fits; a problem's tick on the vertical one.
+define test_scrollbars() -> void {
+    if not window.available() { return }
+    text := ""
+    for i: Int in 0..200 { text = text + "line " + String(i) + "\n" }
+    ed := editor.CodeEditor(text)
+    app := new_app(ed)
+    lh := ed._line_h()
+    v := ed._vbar()
+    test.assert_true(v.length() == 4)
+    test.assert_eq(ed._hbar().length(), 0)                    // (no line wider than the view)
+    // A press near the track's bottom: the view near the end.
+    bx := Int(v[0]) + 2
+    down := window.Event("mouse_down")
+    down.button = 1
+    down.clicks = 1
+    down.x = bx
+    down.y = Int(v[1]) + Int(v[3]) - 3
+    app.dispatch(down)
+    test.assert_true(ed.top > 150)
+    // Dragged back to the top.
+    mv := window.Event("mouse_move")
+    mv.x = bx
+    mv.y = Int(v[1])
+    mv.left = true
+    app.dispatch(mv)
+    up := window.Event("mouse_up")
+    up.button = 1
+    up.x = bx
+    up.y = Int(v[1])
+    app.dispatch(up)
+    test.assert_eq(ed.top, 0)
+    test.assert_eq(ed.cursor.line, 0)                        // (the bar's: the cursor didn't move)
+    // A short text: none.
+    ed.set_text("a\nb\n")
+    test.assert_eq(ed._vbar().length(), 0)
+    // A wide line: the horizontal bar; dragged: scrolled sideways.
+    long := ""
+    for i: Int in 0..300 { long = long + "x" }
+    ed.set_text(long + "\n")
+    h := ed._hbar()
+    test.assert_eq(h.length(), 4)
+    down.x = Int(h[0]) + Int(h[2]) - 3
+    down.y = Int(h[1]) + 2
+    app.dispatch(down)
+    up.x = down.x
+    up.y = down.y
+    app.dispatch(up)
+    test.assert_true(ed.scroll_x > 0)
+    ed.wrap = true
+    test.assert_eq(ed._hbar().length(), 0)                    // (wrapping: nothing to scroll sideways)
+    ed.wrap = false
+    // A problem's tick on the vertical bar (red).
+    ed.set_text(text)
+    ed.set_marks([editor.Mark(100, 0, "bad")])
+    app.draw()
+    v = ed._vbar()
+    total := ed.row_count()
+    ty := Int(v[1]) + Int(v[3]) * 100 / total
+    test.assert_eq(app.win.pixel(Int(v[0]) + Int(v[2]) - 2, ty), ed._mark_color("error") % 16777216)
+    app.close()
+}
+
+// ───── jumps: centred ─────
+
+// move_to(center=true): a line off the screen comes to its middle (not its
+// edge); one on it stays where it is; an editor without a size yet centres
+// it at its first draw.
+define test_move_to_center() -> void {
+    if not window.available() { return }
+    lines := []
+    for i: Int in 0..300 { lines.append("line " + String(i)) }
+    text := "\n".join(lines)
+    ed := editor.CodeEditor(text)
+    app := new_app(ed)
+    rows := ed._rows_visible()
+    test.assert_true(rows > 4)
+    ed.move_to(editor.Pos(200, 0), center=true)
+    test.assert_eq(ed.top, 200 - rows / 2)
+    ed.move_to(editor.Pos(202, 0), center=true)                     // (on the screen: no scroll)
+    test.assert_eq(ed.top, 200 - rows / 2)
+    ed.move_to(editor.Pos(10, 0))                                   // (a plain move: at the edge, as before)
+    test.assert_eq(ed.top, 10)
+    // Not laid out yet (a file just opened): centred once it's drawn.
+    ed2 := editor.CodeEditor(text)
+    ed2.move_to(editor.Pos(150, 0), center=true)
+    app2 := new_app(ed2)
+    app2.draw()
+    test.assert_eq(ed2.top, 150 - ed2._rows_visible() / 2)
+    test.assert_eq(ed2.cursor.line, 150)
+}
