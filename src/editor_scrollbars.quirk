@@ -123,6 +123,12 @@ extend CodeEditor {
         return out
     }
 
+    --- Whether the minimap is drawn now: on, and (minimap_autohide) the mouse over the editor, it focused, or its box dragged. ---
+    define minimap_shown(self) -> Bool {
+        if self._mm_w() == 0 { return false }
+        return not self.minimap_autohide or self.hovered or self.focused or self._sb_drag == "m"
+    }
+
     define _draw_minimap(self, win: window.Window, t: ui.Theme) -> void {
         b := self._mm_box()
         if b.length() == 0 { return }
@@ -131,6 +137,10 @@ extend CodeEditor {
         bw: Int = b[2]
         bh: Int = b[3]
         bg := self._color("background")
+        if not self.minimap_shown() {
+            win.rect(bx, by, bw, bh, bg)                          // (hidden: its room, empty)
+            return
+        }
         win.clip(bx, by, bw, bh)
         win.rect(bx, by, bw, bh, bg)
         fr := self._mm_frame()

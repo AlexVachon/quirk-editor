@@ -137,6 +137,7 @@ struct CodeEditor : ui.Widget {
     lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
     scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
     minimap: Bool            // the file in small at the right (VS Code's): its colours, where the view is; a click / drag scrolls
+    minimap_autohide: Bool   // the minimap drawn only with the mouse over the editor or the editor focused (its room kept: the text doesn't move)
     _mm_segs: List           // per line, its minimap runs ([start col, end col, ink]; null: not worked out)
     _mm_gen: Int             // bumped whenever runs are forgotten (the minimap's canvas: drawn again)
     _mm_full_gen: Int        // the _mm_gen of the last time all of them were (or lines added or removed)
@@ -302,6 +303,7 @@ struct CodeEditor : ui.Widget {
         self.lightbulb_line = -1
         self.scrollbars = true
         self.minimap = false
+        self.minimap_autohide = false
         self._mm_segs = []
         self._mm_gen = 0
         self._mm_full_gen = 0

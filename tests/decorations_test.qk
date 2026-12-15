@@ -207,3 +207,38 @@ define test_inlay_hints() -> void {
     test.assert_eq(ed.screen_x(3, 3) - ed.screen_x(3, 2, end=true), 4 * cw)
     app.close()
 }
+
+// minimap_autohide: drawn only with the mouse over the editor or it
+// focused; its room kept either way (the text doesn't move).
+define test_minimap_autohide() -> void {
+    if not window.available() { return }
+    lines := []
+    for i: Int in 0..200 { lines.append("    x := " + String(i)) }
+    ed := editor.CodeEditor("\n".join(lines), syntax.quirk())
+    app := new_app(ed)
+    ed.minimap = true
+    cols := ed._wrap_cols()
+    test.assert_true(ed.minimap_shown())
+    ed.minimap_autohide = true
+    test.assert_true(ed.focused)
+    test.assert_true(ed.minimap_shown())                             // (focused)
+    app.focus_on(null)
+    test.assert_false(ed.focused)
+    out := window.Event("mouse_move")
+    out.x = -50
+    out.y = -50
+    app.dispatch(out)
+    test.assert_false(ed.minimap_shown())                            // (neither)
+    test.assert_eq(ed._wrap_cols(), cols)                             // (its room kept)
+    ed.draw(app.win, app.theme)
+    over := window.Event("mouse_move")
+    over.x = ed.x + 20
+    over.y = ed.y + 20
+    app.dispatch(over)
+    test.assert_true(ed.hovered)
+    test.assert_true(ed.minimap_shown())                             // (the mouse over it)
+    ed.draw(app.win, app.theme)
+    ed.minimap_autohide = false
+    app.dispatch(out)
+    test.assert_true(ed.minimap_shown())                             // (off: always)
+}
