@@ -125,6 +125,7 @@ struct CodeEditor : ui.Widget {
     folds: List              // [start, end]: the blocks folded — lines start+1..end hidden, start shown with ⋯; by start
     folding: Bool            // the gutter's fold arrows (false: none, and no folding)
     line_numbers: Bool       // the gutter's line numbers (false: the fold arrows and change bars only)
+    mark_line_numbers: Bool  // a line with an error or a warning (its marks): its number in that colour
     wrap: Bool               // long lines wrap at the editor's width (word wrap; not in a diff: spacers)
     sticky: Bool             // sticky scroll: the first lines of the blocks the top line is in, pinned at the top
     _sticky: List            // the lines pinned now (drawn; clicked: gone to)
@@ -291,6 +292,7 @@ struct CodeEditor : ui.Widget {
         self.folds = []
         self.folding = true
         self.line_numbers = true
+        self.mark_line_numbers = true
         self.wrap = false
         self.sticky = false
         self._sticky = []

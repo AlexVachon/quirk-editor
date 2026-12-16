@@ -63,6 +63,7 @@ extend CodeEditor {
         keep_sx := self.scroll_x
         // (the name at the cursor's uses, shaded; the bracket there and its pair, boxed)
         occ := self._occurrences_now(first, self._line_of_row(self.top + rows))
+        marked := self.mark_line_numbers ? self.marked_lines() : {}
         oi := 0
         occ_bg := ui.mix(self._color("selection"), self._color("background"), 45)      // (the theme's, light or dark)
         bm: List = self.bracket_match and not has_sel ? self.matching_bracket() : null
@@ -125,6 +126,7 @@ extend CodeEditor {
             if self.line_numbers and first_row {
                 num := String(i + 1)
                 num_color := i == self.cursor.line ? self._color("gutter_current") : self._color("gutter_text")
+                if marked.has(String(i)) { num_color = self._mark_color(String(marked[String(i)])) }
                 self._text(win, num, self.x + gw - self._fold_w() - (num.length() + 1) * cw, y + 1, num_color)
             }
             if i == self.lightbulb_line and first_row {

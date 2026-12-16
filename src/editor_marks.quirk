@@ -112,6 +112,21 @@ extend CodeEditor {
         self.marks = kept
     }
 
+    --- The lines with an error or a warning: line (as a String) -> "error" / "warning" (the worse). ---
+    define marked_lines(self) -> Map {
+        out := {}
+        for x in self.marks {
+            m: Mark = x
+            key := String(m.line)
+            if m.level == "warning" {
+                if not out.has(key) { out[key] = "warning" }
+            } elif m.level != "info" and m.level != "note" and m.level != "hint" {
+                out[key] = "error"
+            }
+        }
+        return out
+    }
+
     define _mark_color(self, level: String) -> Int {
         if level == "warning" { return self._find_color("warning", "#cca700") }
         if level == "info" or level == "note" { return self._find_color("info", "#3794ff") }

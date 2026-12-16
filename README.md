@@ -62,7 +62,9 @@ app.run()
   level="error", end_col=-1)])` draws a wavy line under the word at `col`
   (red errors, yellow warnings, blue info), the message as the tooltip;
   `next_mark(backward)` goes to the next one (F8), `mark_at(pos)`. Lines
-  added or taken out above a mark move it.
+  added or taken out above a mark move it. A line with an error or a
+  warning has its number in that colour (`mark_line_numbers`, on;
+  `marked_lines()`: line -> the worse level).
 - **Hover card** (as VS Code's): `on_hover(editor, at)` is called when the
   mouse comes onto a word (`at`: the `Pos` where it starts; once per word);
   answer with `show_hover(at, markdown)`, now or later (false if the mouse

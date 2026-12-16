@@ -135,3 +135,42 @@ define test_lightbulb() -> void {
     test.assert_false(ed.folded_at(0))
     app.close()
 }
+
+// A line with an error or a warning: its number in that colour (the worse
+// of its marks); mark_line_numbers false: the gutter's own colour.
+define test_marked_line_numbers() -> void {
+    ed := editor.CodeEditor("a\nb\nc\nd\n")
+    ed.set_marks([editor.Mark(1, 0, "w", level="warning"), editor.Mark(1, 0, "e"), editor.Mark(2, 0, "w", level="warning"),
+                  editor.Mark(3, 0, "i", level="info")])
+    test.assert_eq(ed.marked_lines(), {"1": "error", "2": "warning"})
+    if not window.available() { return }
+    app := new_app(ed)
+    ed.move_to(P(0, 0))
+    app.draw()
+    lh := ed._line_h()
+    // The number's pixels on a row: the colours drawn in the gutter's number column.
+    inks := fn(line) {
+        found := {}
+        for x in 0..(ed._gutter_w() - ed._fold_w()) {
+            for y in 0..lh { found[_rgb(app.win.pixel(ed.x + x, ed.y + Int(line) * lh + y))] = true }
+        }
+        return found
+    }
+    red: Map = inks(1)
+    test.assert_true(red.has(_rgb(ed._mark_color("error"))))
+    yellow: Map = inks(2)
+    test.assert_true(yellow.has(_rgb(ed._mark_color("warning"))))
+    plain: Map = inks(3)
+    test.assert_false(plain.has(_rgb(ed._mark_color("info"))))
+    ed.mark_line_numbers = false
+    app.draw()
+    off: Map = inks(1)
+    test.assert_false(off.has(_rgb(ed._mark_color("error"))))
+    app.close()
+}
+
+// A colour's red, green, blue (pixels read back have no alpha).
+define _rgb(c: Int) -> String {
+    ch := window.channels(c)
+    return String(ch.slice(0, 3))
+}
