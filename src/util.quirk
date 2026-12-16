@@ -176,6 +176,9 @@ define _shift_lines(items: List, d: Int, delta: Int, keep_at_d: Bool) -> List {
 
 // A line's indentation, a tab as `tab` columns.
 define _indent_width(line: String, tab: Int) -> Int {
+    k := line.length() - line.lstrip().length()
+    if k == 0 { return 0 }
+    if line.substring(0, k).count(" ") == k { return k }   // (spaces only: no character looked at one by one)
     w := 0
     for i: Int in 0..line.length() {
         c := line[i]
@@ -280,4 +283,9 @@ define _title_case(s: String) -> String {
         }
     }
     return out
+}
+
+// A line (its indentation left out) that is "---" alone, spaces after it allowed.
+define _is_rule(rest: String) -> Bool {
+    return rest.startswith("---") and (rest.length() == 3 or rest.rstrip() == "---")
 }

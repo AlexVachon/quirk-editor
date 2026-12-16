@@ -3,7 +3,7 @@
 from typing.primitives.string use { String }
 from typing.collections.list use { List }
 from .buffer use { Pos }
-from .util use { _max, _min, _indent_width, _add_range }
+from .util use { _max, _min, _indent_width, _add_range, _is_rule }
 from .index use { CodeEditor }
 
 extend CodeEditor {
@@ -54,10 +54,14 @@ extend CodeEditor {
         // Indentation: a stack of [line, indent]; a line as deep or less closes them.
         stack := []
         last := -1                                        // the last line with text
+        rests := []                                       // each line without its indentation (once: a big file's every line)
         for i: Int in 0..n {
             line: String = lines[i]
-            if line.trim() == "" { continue }
-            d := _indent_width(line, self.tab_size)
+            rest := line.lstrip()
+            rests.append(rest)
+            if rest == "" { continue }
+            k := line.length() - rest.length()
+            d := k == 0 or line.substring(0, k).count(" ") == k ? k : _indent_width(line, self.tab_size)
             while stack.length() > 0 {
                 top: List = stack[stack.length() - 1]
                 if Int(top[1]) < d { break }
@@ -77,17 +81,17 @@ extend CodeEditor {
         mark := self.language != null ? self.language.line_comment() : ""
         i := 0
         while i < n {
-            t := String(lines[i]).trim()
-            if t == "---" {
+            t := String(rests[i])
+            if _is_rule(t) {
                 j := i + 1
-                while j < n and String(lines[j]).trim() != "---" { j = j + 1 }
+                while j < n and not _is_rule(String(rests[j])) { j = j + 1 }
                 if j < n and j > i { _add_range(found, starts, i, j) }
                 i = j + 1
                 continue
             }
             if mark != "" and t.startswith(mark) {
                 j := i
-                while j + 1 < n and String(lines[j + 1]).trim().startswith(mark) { j = j + 1 }
+                while j + 1 < n and String(rests[j + 1]).startswith(mark) { j = j + 1 }
                 if j > i { _add_range(found, starts, i, j) }
                 i = j + 1
                 continue

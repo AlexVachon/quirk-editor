@@ -21,14 +21,32 @@ extend CodeEditor {
     define _widest_cols(self) -> Int {
         if self._widest_key != self._rows_gen {
             w := 0
+            at := 0
             for i: Int in 0..self.buffer.line_count() {
                 v := self._vcol(i, self.buffer.line(i).length())
-                if v > w { w = v }
+                if v > w {
+                    w = v
+                    at = i
+                }
             }
             self._widest = w
+            self._widest_line = at
             self._widest_key = self._rows_gen
         }
         return self._widest
+    }
+
+    // An edit within line `d` (the widest known): whether that's still known
+    // without reading every line — it got wider, or wasn't the widest.
+    define _widest_after(self, d: Int) -> Bool {
+        if self._widest_key != self._rows_gen { return false }
+        v := self._vcol(d, self.buffer.line(d).length())
+        if v >= self._widest {
+            self._widest = v
+            self._widest_line = d
+            return true
+        }
+        return d != self._widest_line
     }
 
     // ----- the minimap -----

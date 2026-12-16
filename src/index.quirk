@@ -159,6 +159,7 @@ struct CodeEditor : ui.Widget {
     _sb_drag: String         // the bar's thumb being dragged: "v", "h", "" none
     _sb_grab: Int            // where in the thumb it was taken (px)
     _widest: Int             // the widest line's columns (the horizontal bar), for _widest_key
+    _widest_line: Int        // a line that wide
     _widest_key: Int
     on_lightbulb: Callable   // on_lightbulb(editor, line): the lightbulb clicked
     on_breakpoint: Callable  // on_breakpoint(editor, line): the gutter's left edge clicked (toggle one there)
@@ -326,6 +327,7 @@ struct CodeEditor : ui.Widget {
         self._sb_drag = ""
         self._sb_grab = 0
         self._widest = 0
+        self._widest_line = 0
         self._widest_key = -1
         self.on_lightbulb = null
         self.on_breakpoint = null

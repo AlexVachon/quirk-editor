@@ -27,6 +27,7 @@ struct CompletionItem {
     data: Any
     resolved: Bool
     snippet: Bool            // `insert` is a snippet (its $1 / ${1:x} / $0 places), whatever its kind
+    _low: String             // `filter` in lower case (worked out at the first filtering; "" before)
 
     define __init(self, label: String, kind: String = "text", detail: String = "", insert: String = "", start: Int = -1, filter: String = "", doc: String = "", data: Any = null, snippet: Bool = false) -> void {
         self.label = label
@@ -39,6 +40,7 @@ struct CompletionItem {
         self.data = data
         self.resolved = false
         self.snippet = snippet
+        self._low = ""
     }
 
     define __str(self) -> String {
@@ -54,28 +56,32 @@ that starts with it scores highest (the same case higher still), then one
 whose words start with its letters (`get_user` for "gu").
 ---
 define match_score(name: String, typed: String) -> List {
+    return _score(name, name.lower(), typed, typed.lower())
+}
+
+// match_score with `name` and `typed` in lower case given (`n`, `t`: worked out once).
+define _score(name: String, n: String, typed: String, t: String) -> List {
     if typed == "" { return [1, []] }
-    n := name.lower()
-    t := typed.lower()
     if n.startswith(t) {
         idx := []
         for i: Int in 0..t.length() { idx.append(i) }
         return [name.startswith(typed) ? 100 : 90, idx]
     }
-    // In order, preferring the starts of words (after _ or a capital).
+    // In order (each letter the first after the one before: found natively),
+    // preferring the starts of words (after _ or a capital).
     idx := []
-    j := 0
-    starts := 0
-    i := 0
-    while i < n.length() and j < t.length() {
-        if n[i] == t[j] {
-            if i == 0 or name[i - 1] == "_" or (name[i] >= "A" and name[i] <= "Z") { starts = starts + 1 }
-            idx.append(i)
-            j = j + 1
-        }
-        i = i + 1
+    at := 0
+    for j: Int in 0..t.length() {
+        k := n.find(t[j], at)
+        if k < 0 { return [0, []] }
+        idx.append(k)
+        at = k + 1
     }
-    if j < t.length() { return [0, []] }
+    starts := 0
+    for x in idx {
+        i := Int(x)
+        if i == 0 or name[i - 1] == "_" or (name[i] >= "A" and name[i] <= "Z") { starts = starts + 1 }
+    }
     return [10 + starts * 5 - idx.length() + (t.length() * 10 / (n.length() + 1)), idx]
 }
 
@@ -86,9 +92,11 @@ The items that match `typed`, best first (equal ones in the order given):
 define filter_items(items: List, typed: String) -> List {
     scored := []
     i := 0
+    low := typed.lower()
     for x in items {
         item: CompletionItem = x
-        m := match_score(item.filter, typed)
+        if item._low == "" { item._low = item.filter.lower() }
+        m := _score(item.filter, item._low, typed, low)
         s: Int = m[0]
         if s > 0 { scored.append([s, i, item, m[1]]) }
         i = i + 1

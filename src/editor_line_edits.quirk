@@ -342,7 +342,9 @@ extend CodeEditor {
         self._fix_folds(d, self.buffer.line_count() - self._line_count)
         self._snippet_edited()
         if self._peek != null { self.close_peek() }        // (its lines no longer the text's)
+        keep_widest := one != null and Int(one[0]) == d and self._widest_after(d)     // (typed in one line: the others' widths are still known)
         self._rows_gen = self._rows_gen + 1                 // (wrapping: the rows again — a typed group keeps its version)
+        if keep_widest { self._widest_key = self._rows_gen }
         self.occurrences = []                               // (a server's: their places moved; asked again)
         self._shift_marks(d)
         self._hover_at = null
