@@ -93,6 +93,7 @@ extend CodeEditor {
         t.wrap = self.wrap
         t.sticky = self.sticky
         for b in self.breakpoints { t.breakpoints.append(b) }
+        for b in self.bookmarks { t.bookmarks.append(b) }
         t.whitespace = self.whitespace
         t.folding = self.folding
         t.set_language(self.language)

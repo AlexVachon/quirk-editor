@@ -4,7 +4,7 @@ use window
 from typing.primitives.string use { String }
 from typing.collections.list use { List }
 from .buffer use { Pos }
-from .util use { Mark, _is_word, _shift_lines }
+from .util use { Mark, _is_word, _shift_lines, _shift_line_list }
 from .index use { CodeEditor }
 
 extend CodeEditor {
@@ -80,6 +80,7 @@ extend CodeEditor {
         if delta == 0 or d < 0 { return }
         self.spacers = _shift_lines(self.spacers, d, delta, true)
         self._shift_breakpoints(d, delta)
+        if self.bookmarks.length() > 0 { self.bookmarks = _shift_line_list(self.bookmarks, d, delta) }
         self.line_colors = _shift_lines(self.line_colors, d, delta, false)
         self.highlights = _shift_lines(self.highlights, d, delta, false)
         self.line_actions = _shift_lines(self.line_actions, d, delta, true)

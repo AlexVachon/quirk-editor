@@ -114,6 +114,21 @@ define _same_case(like: String, text: String) -> String {
     return text
 }
 
+// Lines added or taken out at `d`: the `lines` after it moved (those in the
+// lines taken out: on `d`), sorted, no line twice.
+define _shift_line_list(lines: List, d: Int, delta: Int) -> List {
+    out := []
+    for x in lines {
+        b := Int(x)
+        if b > d {
+            b = b + delta
+            if b < d { b = d }
+        }
+        if out.count(b) == 0 { out.append(b) }
+    }
+    return out
+}
+
 // ===== marks (diagnostics) =====
 
 ---

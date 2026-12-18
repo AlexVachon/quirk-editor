@@ -237,6 +237,21 @@ extend CodeEditor {
         cx := Double(self.x) + Double(cw) * 0.9
         cy := Double(y) + Double(lh) / 2.0
         r := Double(_max(3, lh / 4))
+        if self.bookmarks.count(i) > 0 {
+            // (a ribbon: a notch at its foot; a breakpoint's dot over it)
+            ink := self._find_color("bookmark", "#3794ff")
+            bw := _max(4, Int(r * 1.5))
+            bx := Int(cx) - bw / 2
+            top := y + 2
+            h := lh - 4
+            win.rect(bx, top, bw, h, ink)
+            notch := bw / 2
+            gut := self._color("gutter")
+            for k: Int in 0..notch {
+                w := (notch - k) * 2 - 1
+                if w > 0 { win.rect(Int(cx) - w / 2, top + h - 1 - k, w, 1, gut) }
+            }
+        }
         has := self.breakpoints.count(i) > 0
         if has {
             win.smooth_circle(cx, cy, r, self._find_color("breakpoint", "#e51400"))

@@ -107,6 +107,38 @@ define test_breakpoints_and_stopped_line() -> void {
     app.close()
 }
 
+// Bookmarks: blue ribbons at the gutter's left, moved with the lines; the next / previous one going round.
+define test_bookmarks() -> void {
+    ed := editor.CodeEditor("a\nb\nc\nd\ne\n")
+    test.assert_true(ed.toggle_bookmark(3))
+    test.assert_true(ed.toggle_bookmark(1))
+    test.assert_eq(ed.bookmarks, [1, 3])
+    ed.move_to(P(1, 0))
+    test.assert_eq(ed.bookmark_after(), 3)
+    test.assert_eq(ed.bookmark_after(backward=true), 3)                    // (round)
+    ed.move_to(P(3, 0))
+    test.assert_eq(ed.bookmark_after(), 1)
+    test.assert_eq(ed.bookmark_after(wrap=false), -1)
+    test.assert_eq(ed.bookmark_after(backward=true), 1)
+    ed.move_to(P(0, 0))
+    ed.insert("x\ny\n")
+    test.assert_eq(ed.bookmarks, [3, 5])
+    ed.move_to(P(2, 0))
+    ed.select(P(2, 0), P(4, 0))
+    ed.delete_selection()                                                  // (line 3's taken out: it's on 2)
+    test.assert_eq(ed.bookmarks, [2, 3])
+    test.assert_false(ed.toggle_bookmark(2))
+    test.assert_eq(ed.twin().bookmarks, [3])
+    if not window.available() { return }
+    app := new_app(ed)
+    ed.top = 0
+    app.draw()
+    lh := ed._line_h()
+    cx := ed.x + Int(Double(ed._char_w()) * 0.9)
+    test.assert_eq(app.win.pixel(cx, ed.y + 3 * lh + 4), window.hex("#3794ff") % 16777216)
+    app.close()
+}
+
 // The lightbulb: drawn in its line's gutter (the fold column); a click on
 // it calls on_lightbulb (not a fold).
 define test_lightbulb() -> void {

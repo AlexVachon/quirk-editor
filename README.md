@@ -20,6 +20,9 @@ app.run()
   that `modified()` compares with the saved one.
 - **Colours** from the `syntax` package, recomputed only from the edited line on;
   a line-number gutter; the current line highlighted.
+- **Bookmarks:** `toggle_bookmark(line)`, `set_bookmarks(lines)`, `bookmarks`
+  (sorted, moved with the lines as you edit), `bookmark_after(backward, wrap)`
+  — blue ribbons at the gutter's left edge (the `bookmark` colour).
 - **Keys:** arrows (Ctrl: by word, Shift: select), Home (first non-blank, then
   column 0) / End, Page Up / Down, Ctrl+Home / End; Backspace / Delete (Ctrl: a
   word; Backspace in the indentation: a whole level); Enter keeps the

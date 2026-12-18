@@ -184,6 +184,51 @@ extend CodeEditor {
         return not had
     }
 
+    --- Set the lines bookmarked (blue ribbons at the gutter's left, moved with edits). ---
+    define set_bookmarks(self, lines: List) -> void {
+        out := []
+        for x in lines {
+            n := Int(x)
+            if n >= 0 and out.count(n) == 0 { out.append(n) }
+        }
+        out.sort(fn(a, b) { return Int(a) - Int(b) })
+        self.bookmarks = out
+    }
+
+    --- A bookmark at `line` (or none any more): true if there's one now. ---
+    define toggle_bookmark(self, line: Int) -> Bool {
+        kept := []
+        had := false
+        for x in self.bookmarks {
+            if Int(x) == line { had = true } else { kept.append(x) }
+        }
+        if not had { kept.append(line) }
+        self.set_bookmarks(kept)
+        return not had
+    }
+
+    ---
+    The bookmarked line after the cursor's (`backward`: before it), going
+    round; -1 if there's none (or only the cursor's, with `wrap` false).
+    ---
+    define bookmark_after(self, backward: Bool = false, wrap: Bool = true) -> Int {
+        n := self.bookmarks.length()
+        if n == 0 { return -1 }
+        at := self.cursor.line
+        if backward {
+            i := n - 1
+            while i >= 0 {
+                if Int(self.bookmarks[i]) < at { return Int(self.bookmarks[i]) }
+                i = i - 1
+            }
+            return wrap ? Int(self.bookmarks[n - 1]) : -1
+        }
+        for x in self.bookmarks {
+            if Int(x) > at { return Int(x) }
+        }
+        return wrap ? Int(self.bookmarks[0]) : -1
+    }
+
     --- The line a debugged program is paused at (-1: none): marked, and shown. ---
     define set_stopped(self, line: Int) -> void {
         self.stopped_line = line

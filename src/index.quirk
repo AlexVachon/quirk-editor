@@ -135,6 +135,7 @@ struct CodeEditor : ui.Widget {
     _ranges_tab: Int         // the tab_size they were worked out with
     _blocks_gen: Int         // bumped when the blocks may have changed (an edit that changed a line's shape...)
     breakpoints: List        // the lines with a breakpoint (red dots at the gutter's left; they move with edits), sorted
+    bookmarks: List          // the lines bookmarked (blue ribbons at the gutter's left; they move with edits), sorted
     stopped_line: Int        // the line a debugged program is paused at (a yellow arrow and band; -1: none)
     lightbulb_line: Int      // the line with quick fixes: a lightbulb in its gutter (-1: none)
     scrollbars: Bool         // a vertical bar at the right (with its marks), a horizontal one at the bottom when lines are wider
@@ -304,6 +305,7 @@ struct CodeEditor : ui.Widget {
         self._ranges_tab = -1
         self._blocks_gen = 0
         self.breakpoints = []
+        self.bookmarks = []
         self.stopped_line = -1
         self.lightbulb_line = -1
         self.scrollbars = true
