@@ -118,6 +118,7 @@ struct CodeEditor : ui.Widget {
     search_regex: Bool       // a regular expression (POSIX extended)
     search_error: String     // why the regex doesn't compile ("" if it does)
     matches: List            // the Founds of the search, in order
+    search_scope: List       // [start, end]: only the matches between them (find in selection; moved with the text), or null
     find_bar: FindBar        // Ctrl+F / Ctrl+H (null until first opened)
     marks: List              // the Marks shown (diagnostics), by line
     line_changes: List       // [line, kind] lists: the gutter's change bars (kind "added", "modified", "deleted"), by line
@@ -286,6 +287,7 @@ struct CodeEditor : ui.Widget {
         self.search_regex = false
         self.search_error = ""
         self.matches = []
+        self.search_scope = null
         self.find_bar = null
         self.marks = []
         self.line_changes = []

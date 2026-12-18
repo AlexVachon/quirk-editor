@@ -34,6 +34,8 @@ extend CodeEditor {
         ki := 0
         find_bg := self._find_color("find_match", "#623315")
         find_cur := self._find_color("find_current", "#9e6a03")
+        scope: List = self.search_scope
+        scope_bg := scope != null ? self._find_color("find_scope", "#26303b") : 0
         win.clip(self.x, self.y, self.width, self.height)
         // (the blocks that fold: their arrows, the mouse in the gutter; the folded ones' always)
         fold_starts: Map = null
@@ -143,6 +145,20 @@ extend CodeEditor {
                 win.clip(from_x, y, end_x - from_x, lh)
             } else {
                 win.clip(self.x + gw, self.y, self.width - gw, self.height)
+            }
+            if scope != null {
+                ss: Pos = scope[0]
+                se: Pos = scope[1]
+                if i >= ss.line and i <= se.line {
+                    a := self._vcol(i, i == ss.line ? ss.col : 0)
+                    ax := text_x + self._col_x(a) - self.scroll_x
+                    if i < se.line {
+                        win.rect(ax, y, self.x + self.width - ax, lh, scope_bg)       // (to the edge: its line break in it)
+                    } else {
+                        b := self._vcol(i, se.col, end=true)
+                        if b > a { win.rect(ax, y, self._col_x(b) - self._col_x(a), lh, scope_bg) }
+                    }
+                }
             }
             while hi < self.highlights.length() and Int((self.highlights[hi] as List)[0]) <= i {
                 hl: List = self.highlights[hi]

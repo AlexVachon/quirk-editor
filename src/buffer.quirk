@@ -6,6 +6,17 @@ from typing.collections.list use { List }
 // ===== positions =====
 
 --- A place in the text: `line` (0 = the first), `col` (characters into it). ---
+// Anchor `p` moved past the text put at `at` (ending at `end`); `left`: one right at `at` stays.
+define _anchor_inserted(p: Pos, at: Pos, end: Pos, left: Bool) -> void {
+    if p.before(at) or (left and p.same(at)) { return }
+    if p.line == at.line {
+        p.col = end.col + (p.col - at.col)
+        p.line = end.line
+    } else {
+        p.line = p.line + (end.line - at.line)
+    }
+}
+
 struct Pos {
     line: Int
     col: Int
@@ -78,6 +89,8 @@ struct TextBuffer {
     _batch: Bool         // begin_batch .. end_batch: every edit in one group
     _batch_group: List
     _log: List           // (non-null) every edit made is appended here too
+    anchors: List        // Pos kept in place as the text changes (moved in place by every edit, undo and redo too)
+    left_anchors: List   // ... those that stay before text put where they are (the start of a range)
     _edits: Int          // the edits since take_edit()
     _edit: List          // the first of them: [line, col, inserted, removed] (null: across lines)
     read_only: Bool      // edits (typing, paste, undo...) do nothing; set_text still replaces it
@@ -90,6 +103,8 @@ struct TextBuffer {
         self._batch = false
         self._batch_group = null
         self._log = null
+        self.anchors = []
+        self.left_anchors = []
         self._edits = 0
         self._edit = null
         self.set_text(text)
@@ -335,7 +350,9 @@ struct TextBuffer {
         self._note(parts.length() == 1 ? [at.line, at.col, text, ""] : null)
         if parts.length() == 1 {
             self.lines[at.line] = head + text + tail
-            return Pos(at.line, at.col + text.length())
+            end1 := Pos(at.line, at.col + text.length())
+            if self.anchors.length() + self.left_anchors.length() > 0 { self._anchors_inserted(at, end1) }
+            return end1
         }
         first: String = parts[0]
         self.lines[at.line] = head + first
@@ -346,7 +363,35 @@ struct TextBuffer {
         }
         last: String = parts[parts.length() - 1]
         self.lines.insert(at.line + parts.length() - 1, last + tail)
-        return Pos(at.line + parts.length() - 1, last.length())
+        end := Pos(at.line + parts.length() - 1, last.length())
+        self._anchors_inserted(at, end)
+        return end
+    }
+
+    // The anchors after `at` moved past the text put there (ending at `end`).
+    define _anchors_inserted(self, from: Pos, end: Pos) -> void {
+        at := from.copy()                       // (it may be one of them)
+        for x in self.anchors { _anchor_inserted(x, at, end, false) }
+        for x in self.left_anchors { _anchor_inserted(x, at, end, true) }
+    }
+
+    // The anchors after the text taken out between `s` and `e` moved back (those in it: to `s`).
+    define _anchors_deleted(self, a: Pos, b: Pos) -> void {
+        s := a.copy()
+        e := b.copy()
+        for x in self.anchors + self.left_anchors {
+            p: Pos = x
+            if p.before(s) { continue }
+            if p.before(e) {
+                p.line = s.line
+                p.col = s.col
+            } elif p.line == e.line {
+                p.col = s.col + (p.col - e.col)
+                p.line = s.line
+            } else {
+                p.line = p.line - (e.line - s.line)
+            }
+        }
     }
 
     define _raw_delete(self, s: Pos, e: Pos) -> void {
@@ -354,6 +399,7 @@ struct TextBuffer {
         head := self.line(s.line).substring(0, s.col)
         tail := self.line(e.line).substring(e.col, self.line(e.line).length())
         self._note(s.line == e.line ? [s.line, s.col, "", self.line(s.line).substring(s.col, e.col)] : null)
+        if self.anchors.length() + self.left_anchors.length() > 0 { self._anchors_deleted(s, e) }
         i := e.line
         while i > s.line {
             self.lines.remove_at(i)

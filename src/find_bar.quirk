@@ -11,13 +11,31 @@ from .index use { CodeEditor }
 
 // ===== the find bar =====
 
+_find_history := []                 // the texts searched for, the latest last (every editor's)
+_replace_history := []              // ... replaced with
+_HISTORY_MAX := 50
+
+// `text` put last in `history` (taken out from where it was).
+define _remember(history: List, text: String) -> void {
+    if text == "" { return }
+    i := history.length() - 1
+    while i >= 0 {
+        if String(history[i]) == text { history.remove_at(i) }
+        i = i - 1
+    }
+    history.append(text)
+    while history.length() > _HISTORY_MAX { history.remove_at(0) }
+}
+
 ---
 The find / replace bar of a `CodeEditor` (Ctrl+F, Ctrl+H), drawn at its
 top right like VS Code's. It has the keys while `active` (a click in the
 text gives them back; Ctrl+F / a click in a field takes them again):
 Enter / Shift+Enter (or F3 / Shift+F3) the next / previous match, Tab
-between the fields, Alt+C match case, Alt+W whole word, Alt+R regex; in the
-replace field Enter replaces one, Ctrl+Alt+Enter all; Escape closes it.
+between the fields, Alt+C match case, Alt+W whole word, Alt+R regex, Alt+L
+find in selection, Alt+P preserve case; Up / Down go through the texts
+searched for (replaced with, in the replace field) before, in any editor;
+in the replace field Enter replaces one, Ctrl+Alt+Enter all; Escape closes it.
 ---
 struct FindBar {
     editor: CodeEditor
@@ -28,6 +46,8 @@ struct FindBar {
     case_sensitive: Bool
     whole_word: Bool
     use_regex: Bool
+    preserve_case: Bool      // the replacement takes each match's case
+    in_selection: Bool       // only the matches in the selection made when it was turned on (the editor's search_scope)
     find_input: ui.TextInput
     replace_input: ui.TextInput
     x: Int
@@ -37,6 +57,9 @@ struct FindBar {
     _origin: Pos             // where the search started (typing finds from there)
     _boxes: Map              // button name -> [x, y, w, h], from the last draw
     _skip: String            // the text an Alt shortcut may also type
+    _hist_at: Int            // where Up / Down are in the history (-1: not in it)
+    _draft: String           // the field's text before going into the history
+    _opened_sel: List        // the selection when it was opened ([start, end]; null: none)
 
     define __init(self, editor: CodeEditor) -> void {
         self.editor = editor
@@ -47,6 +70,8 @@ struct FindBar {
         self.case_sensitive = false
         self.whole_word = false
         self.use_regex = false
+        self.preserve_case = false
+        self.in_selection = false
         self.find_input = ui.TextInput("", placeholder="Find", columns=20)
         self.replace_input = ui.TextInput("", placeholder="Replace", columns=20)
         self.x = 0
@@ -56,14 +81,26 @@ struct FindBar {
         self._origin = Pos(0, 0)
         self._boxes = {}
         self._skip = ""
+        self._hist_at = -1
+        self._draft = ""
+        self._opened_sel = null
     }
 
     --- Show it with the keys in the find field (its text selected); `replace`: with the replace field. ---
     define open(self, replace: Bool = false) -> void {
         ed := self.editor
-        if ed.has_selection() and ed.selection_start().line == ed.selection_end().line {
-            self.find_input.text = ed.selected_text()
+        lines := ed.has_selection() and ed.selection_start().line != ed.selection_end().line
+        if self.is_open and self.in_selection and ed.search_scope != null {
+            // (open already, finding in a selection — Ctrl+H to replace in it: it stays)
+        } elif self.in_selection and lines {
+            ed.set_search_scope(ed.selection_start(), ed.selection_end())     // (it stays on: the selection is where to look)
+        } else {
+            self.in_selection = false
+            ed.clear_search_scope()
+            if ed.has_selection() and not lines { self.find_input.text = ed.selected_text() }
         }
+        if not self.is_open { self._opened_sel = ed.has_selection() ? [ed.selection_start(), ed.selection_end()] : null }
+        self._hist_at = -1
         self.find_input.select_all()
         self._origin = ed.selection_start()
         self.is_open = true
@@ -75,6 +112,7 @@ struct FindBar {
 
     --- Hide it; the search stops (its text is kept for next time). ---
     define close(self) -> void {
+        self._remember()
         self.is_open = false
         self.active = false
         self.editor.clear_search()
@@ -91,7 +129,64 @@ struct FindBar {
         if not self.editor.find_from(self._origin) { self.editor.move_to(self._origin) }
     }
 
+    // The fields' texts put in the history.
+    define _remember(self) -> void {
+        _remember(_find_history, self.find_input.text)
+        if self.replacing { _remember(_replace_history, self.replace_input.text) }
+        self._hist_at = -1
+    }
+
+    // Up / Down in a field: the history's text before / after (past the latest: what was typed).
+    define _recall(self, by: Int) -> void {
+        history: List = self.in_replace ? _replace_history : _find_history
+        field := self._field()
+        if history.length() == 0 { return }
+        at := self._hist_at
+        if at < 0 {
+            if by > 0 { return }
+            self._draft = field.text
+            at = history.length()
+            if history.length() > 0 and String(history[history.length() - 1]) == field.text { at = at - 1 }  // (the one shown: the one before it)
+        }
+        at = at + by
+        if at < 0 { at = 0 }
+        if at >= history.length() {
+            self._hist_at = -1
+            field.text = self._draft
+        } else {
+            self._hist_at = at
+            field.text = String(history[at])
+        }
+        field.select_all()
+        if not self.in_replace { self._retype() }
+    }
+
+    --- Find in selection on (the selection, or the cursor's line, is where to look) or off. ---
+    define set_in_selection(self, on: Bool) -> void {
+        ed := self.editor
+        self.in_selection = on
+        if on {
+            // (the selection — not a match the search selected — or the one it was opened with)
+            if ed.has_selection() and ed.match_index() < 0 {
+                ed.set_search_scope(ed.selection_start(), ed.selection_end())
+            } elif self._opened_sel != null {
+                ed.set_search_scope(self._opened_sel[0], self._opened_sel[1])
+            } else {
+                ln := ed.cursor.line
+                ed.set_search_scope(Pos(ln, 0), Pos(ln, ed.buffer.line(ln).length()))
+            }
+        } else {
+            ed.clear_search_scope()
+        }
+        self._origin = ed.selection_start()
+    }
+
     define _toggle(self, name: String) -> void {
+        if name == "preserve" {
+            self.preserve_case = not self.preserve_case
+            return
+        }
+        if name == "selection" { self.set_in_selection(not self.in_selection) }
         if name == "case" { self.case_sensitive = not self.case_sensitive }
         if name == "word" { self.whole_word = not self.whole_word }
         if name == "regex" { self.use_regex = not self.use_regex }
@@ -129,14 +224,20 @@ struct FindBar {
                 self.close()
                 return true
             }
-            if e.alt and not ctrl and (k == "c" or k == "w" or k == "r") {
-                self._toggle(k == "c" ? "case" : (k == "w" ? "word" : "regex"))
+            if e.alt and not ctrl and (k == "c" or k == "w" or k == "r" or k == "l" or k == "p") {
+                names := {"c": "case", "w": "word", "r": "regex", "l": "selection", "p": "preserve"}
+                self._toggle(String(names[k]))
                 self._skip = k
                 return true
             }
+            if (k == "up" or k == "down") and not ctrl and not e.alt and not e.shift {
+                self._recall(k == "up" ? -1 : 1)
+                return true
+            }
             if k == "return" or k == "keypad_enter" or k == "enter" or k == "kp_enter" {
+                self._remember()
                 if self.in_replace {
-                    if ctrl and e.alt { ed.replace_all(self.replace_input.text) } else { ed.replace_next(self.replace_input.text) }
+                    if ctrl and e.alt { ed.replace_all(self.replace_input.text, self.preserve_case) } else { ed.replace_next(self.replace_input.text, self.preserve_case) }
                 } else {
                     ed.find_next(e.shift)
                 }
@@ -156,7 +257,9 @@ struct FindBar {
         }
         field := self._field()
         before := self.find_input.text
+        was := field.text
         field.handle(e)
+        if field.text != was { self._hist_at = -1 }           // (typed: out of the history)
         if not self.in_replace and self.find_input.text != before { self._retype() }
         return true
     }
@@ -203,6 +306,10 @@ struct FindBar {
             self._toggle("word")
         } elif self._hit("regex", e.x, e.y) {
             self._toggle("regex")
+        } elif self._hit("selection", e.x, e.y) {
+            self._toggle("selection")
+        } elif self._hit("preserve", e.x, e.y) {
+            self._toggle("preserve")
         } elif self._hit("prev", e.x, e.y) {
             ed.find_next(true)
         } elif self._hit("next", e.x, e.y) {
@@ -210,9 +317,11 @@ struct FindBar {
         } elif self._hit("close", e.x, e.y) {
             self.close()
         } elif self._hit("one", e.x, e.y) {
-            ed.replace_next(self.replace_input.text)
+            self._remember()
+            ed.replace_next(self.replace_input.text, self.preserve_case)
         } elif self._hit("all", e.x, e.y) {
-            ed.replace_all(self.replace_input.text)
+            self._remember()
+            ed.replace_all(self.replace_input.text, self.preserve_case)
         }
     }
 
@@ -241,10 +350,10 @@ struct FindBar {
         count_w := _max(t.text_w("999 of 9999"), t.text_w("No results")) + cw
         tools := 3 * bw
         field_w := _max(10 * cw, 26 * cw)
-        self.width = 18 + pad + field_w + pad + count_w + 3 * bw + pad
+        self.width = 18 + pad + field_w + pad + count_w + 4 * bw + pad
         if self.width > ed.width - 8 {
             field_w = _max(6 * cw, field_w - (self.width - (ed.width - 8)))
-            self.width = 18 + pad + field_w + pad + count_w + 3 * bw + pad
+            self.width = 18 + pad + field_w + pad + count_w + 4 * bw + pad
         }
         rows := self.replacing ? 2 : 1
         self.height = pad + rows * fh + (rows - 1) * pad + pad
@@ -278,16 +387,18 @@ struct FindBar {
         some := ed.matches.length() > 0
         self._button(win, t, "prev", uni ? "↑" : "^", bx, fy, bw, fh, enabled=some)
         self._button(win, t, "next", uni ? "↓" : "v", bx + bw, fy, bw, fh, enabled=some)
-        self._button(win, t, "close", uni ? "×" : "x", bx + 2 * bw, fy, bw, fh)
+        self._button(win, t, "selection", uni ? "≡" : "=", bx + 2 * bw, fy, bw, fh, on=self.in_selection)
+        self._button(win, t, "close", uni ? "×" : "x", bx + 3 * bw, fy, bw, fh)
         if self.replacing {
             ry := fy + fh + pad
             self.replace_input.focused = self.active and self.in_replace and ed.focused
             self.replace_input.measure(t)
             self.replace_input.place(fx, ry, field_w, fh)
             self.replace_input.draw(win, t)
+            self._button(win, t, "preserve", "AB", fx + field_w - bw - 2, ry + 2, bw, fh - 4, on=self.preserve_case)
             self._button(win, t, "one", "Replace", cx, ry, (count_w + bw) / 2 + cw * 2, fh, enabled=some)
             ow := (count_w + bw) / 2 + cw * 2
-            self._button(win, t, "all", "All", cx + ow, ry, bx + 3 * bw - cx - ow, fh, enabled=some)
+            self._button(win, t, "all", "All", cx + ow, ry, bx + 4 * bw - cx - ow, fh, enabled=some)
         }
     }
 }

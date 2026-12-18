@@ -100,6 +100,20 @@ define _expand(repl: String, whole: String, groups: List) -> String {
     return out
 }
 
+// `text` in the case of `like`: all UPPER, all lower, or Capitalized (its first letter); otherwise as it is.
+define _same_case(like: String, text: String) -> String {
+    up := like.upper()
+    low := like.lower()
+    if up == low or text == "" { return text }          // (no letters)
+    if like == up { return text.upper() }
+    if like == low { return text.lower() }
+    first := like.substring(0, 1)
+    if first == first.upper() and first != first.lower() {
+        return text.substring(0, 1).upper() + text.substring(1, text.length())
+    }
+    return text
+}
+
 // ===== marks (diagnostics) =====
 
 ---

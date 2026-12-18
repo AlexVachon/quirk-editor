@@ -42,11 +42,18 @@ app.run()
   or F3 / Shift+F3 the next / previous match, Alt+C match case, Alt+W whole
   word, Alt+R regex (POSIX extended, `\1` groups in the replacement), Enter in
   the replace field replaces one, Ctrl+Alt+Enter all (one undo step); Escape
-  closes it. Every match is highlighted and kept up to date as you edit.
+  closes it. Alt+L finds in the selection (the selection made — or the one
+  the bar was opened with — tinted, and moved with the text as you edit);
+  Alt+P in the replace field preserves case (each match's UPPER, lower or
+  Capitalized). Up / Down in a field go through what was searched for /
+  replaced with before, in any editor. Every match is highlighted and kept
+  up to date as you edit.
   From code: `search(text, case_sensitive, whole_word, use_regex)` → the count,
   `matches` (`Found`: `start`, `end`, `groups`), `find_next(backward)`,
-  `find_from(pos)`, `replace_next(text)`, `replace_all(text)`, `clear_search()`,
-  `open_find(replace)`.
+  `find_from(pos)`, `replace_next(text, preserve_case)`,
+  `replace_all(text, preserve_case)`, `set_search_scope(a, b)` /
+  `clear_search_scope()`, `clear_search()`, `open_find(replace)`. The buffer's
+  `anchors` / `left_anchors` are positions moved with every edit (undo too).
 - **Multiple cursors:** Alt+click adds a cursor (Alt+click on it takes it
   away), Ctrl+Alt+Up / Down one on the line above / below, Ctrl+D the word
   at the cursor then each next place it is (whole words, as VS Code; any

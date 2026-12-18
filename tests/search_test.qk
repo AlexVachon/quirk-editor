@@ -152,3 +152,99 @@ define test_find_bar_keys() -> void {
     test.assert_eq(ed.matches.length(), 0)
     app.close()
 }
+
+define test_search_scope() -> void {
+    ed := editor.CodeEditor("foo\nfoo foo\nfoo\nfoo")
+    ed.search("foo")
+    test.assert_eq(ed.matches.length(), 5)
+    ed.set_search_scope(P(1, 4), P(2, 3))                                  // the second foo of line 2, line 3's
+    test.assert_eq(spans(ed), "2:5-2:8 3:1-3:4")
+    // The scope moves with the text: typed before it, in it.
+    ed.move_to(P(0, 0))
+    ed.insert("x\n")
+    test.assert_eq(spans(ed), "3:5-3:8 4:1-4:4")
+    ed.move_to(P(2, 4))
+    ed.insert("foo ")                                                       // (at its start: in it)
+    test.assert_eq(spans(ed), "3:5-3:8 3:9-3:12 4:1-4:4")
+    ed.undo()
+    ed.undo()
+    test.assert_eq(spans(ed), "2:5-2:8 3:1-3:4")
+    // Replacing in it: only its matches; it grows with them.
+    test.assert_eq(ed.replace_all("barbaz"), 2)
+    test.assert_eq(ed.buffer.text(), "foo\nfoo barbaz\nbarbaz\nfoo")
+    ed.search("ba")
+    test.assert_eq(ed.matches.length(), 4)
+    ed.clear_search_scope()
+    ed.search("foo")
+    test.assert_eq(ed.matches.length(), 3)
+    test.assert_eq(ed.buffer.anchors.length(), 0)
+}
+
+define test_preserve_case() -> void {
+    ed := editor.CodeEditor("Word word WORD wOrd")
+    ed.search("word")
+    test.assert_eq(ed.replace_all("thing", preserve_case=true), 4)
+    test.assert_eq(ed.buffer.text(), "Thing thing THING thing")
+    ed2 := editor.CodeEditor("Foo foo")
+    ed2.search("foo")
+    ed2.find_next()
+    test.assert_true(ed2.replace_next("bar", preserve_case=true))
+    test.assert_eq(ed2.buffer.text(), "Bar foo")
+    ed2.replace_next("bar")
+    test.assert_eq(ed2.buffer.text(), "Bar bar")
+}
+
+define test_find_bar_options_and_history() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("a b a\na c a\na d a")
+    app := new_app(ed)
+    app.draw()
+    // Find in selection (Alt+L): the selection made is where it looks; it's drawn (and found by its box).
+    ed.select(P(1, 0), P(2, 5))
+    key(app, "f", ctrl=true)
+    bar := ed.find_bar
+    typed(app, "a")
+    test.assert_eq(ed.matches.length(), 6)
+    key(app, "l", alt=true)
+    typed(app, "l")                                                         // (Alt's echo skipped)
+    test.assert_true(bar.in_selection)
+    test.assert_eq(bar.find_input.text, "a")
+    test.assert_eq(ed.matches.length(), 4)
+    app.draw()
+    test.assert_true(bar._boxes.has("selection"))
+    test.assert_eq(bar.count_text(), "1 of 4")
+    key(app, "return")
+    test.assert_eq(String(ed.selection_start()), "2:5")
+    // Preserve case (Alt+P) in the replace field.
+    key(app, "h", ctrl=true)
+    key(app, "tab")
+    key(app, "p", alt=true)
+    test.assert_true(bar.preserve_case)
+    app.draw()
+    test.assert_true(bar._boxes.has("preserve"))
+    typed(app, "Q")
+    key(app, "return", ctrl=true, alt=true)
+    test.assert_eq(ed.buffer.text(), "a b a\nq c q\nq d q")              // (the matches are lower case)
+    // Alt+L again: the whole text.
+    key(app, "l", alt=true)
+    test.assert_true(not bar.in_selection)
+    key(app, "escape")
+    // History: Up / Down in the fields, in another editor too.
+    ed2 := editor.CodeEditor("q a z")
+    app2 := new_app(ed2)
+    app2.draw()
+    key(app2, "h", ctrl=true)
+    bar2 := ed2.find_bar
+    test.assert_true(not bar2.in_selection)
+    typed(app2, "z")
+    key(app2, "up")
+    test.assert_eq(bar2.find_input.text, "a")
+    test.assert_eq(ed2.matches.length(), 1)
+    key(app2, "down")
+    test.assert_eq(bar2.find_input.text, "z")                               // (what was typed)
+    key(app2, "tab")
+    key(app2, "up")
+    test.assert_eq(bar2.replace_input.text, "Q")
+    app2.close()
+    app.close()
+}

@@ -6,8 +6,17 @@ from typing.primitives.string use { String }
 from typing.collections.list use { List }
 from .buffer use { Pos }
 from .find_bar use { FindBar }
-from .util use { Found, _MAX_MATCHES, _word_at, _expand, _is_word }
+from .util use { Found, _MAX_MATCHES, _word_at, _expand, _same_case, _is_word }
 from .index use { CodeEditor }
+
+// `list` without the object `x`.
+define _without(list: List, x: Pos) -> List {
+    kept := []
+    for y in list {
+        if y != x { kept.append(y) }
+    }
+    return kept
+}
 
 extend CodeEditor {
     // ----- search -----
@@ -28,11 +37,35 @@ extend CodeEditor {
         return self.matches.length()
     }
 
-    --- Stop searching (no highlights). ---
+    --- Stop searching (no highlights; no scope). ---
     define clear_search(self) -> void {
         self.search_text = ""
         self.search_error = ""
         self.matches = []
+        self.clear_search_scope()
+    }
+
+    ---
+    Only find between `a` and `b` (find in selection); the two move with
+    the text as it's edited. The matches are found again.
+    ---
+    define set_search_scope(self, a: Pos, b: Pos) -> void {
+        self.clear_search_scope()
+        s := self.buffer.clamp(a.before(b) ? a : b).copy()
+        e := self.buffer.clamp(a.before(b) ? b : a).copy()
+        self.search_scope = [s, e]
+        self.buffer.left_anchors.append(s)
+        self.buffer.anchors.append(e)
+        if self.search_text != "" { self._find_all() }
+    }
+
+    --- Find in the whole text again. ---
+    define clear_search_scope(self) -> void {
+        if self.search_scope == null { return }
+        self.buffer.left_anchors = _without(self.buffer.left_anchors, self.search_scope[0])
+        self.buffer.anchors = _without(self.buffer.anchors, self.search_scope[1])
+        self.search_scope = null
+        if self.search_text != "" { self._find_all() }
     }
 
     define _find_all(self) -> void {
@@ -56,6 +89,14 @@ extend CodeEditor {
         }
         i := 0
         n := self.buffer.line_count()
+        lo: Pos = null
+        hi: Pos = null
+        if self.search_scope != null {
+            lo = self.buffer.clamp(self.search_scope[0])
+            hi = self.buffer.clamp(self.search_scope[1])
+            i = lo.line
+            n = hi.line + 1
+        }
         while i < n and found.length() < _MAX_MATCHES {
             line := self.buffer.line(i)
             if rx != null {
@@ -78,6 +119,14 @@ extend CodeEditor {
                 }
             }
             i = i + 1
+        }
+        if lo != null {
+            inside := []
+            for x in found {
+                f: Found = x
+                if not f.start.before(lo) and not hi.before(f.end) { inside.append(f) }
+            }
+            found = inside
         }
         self.matches = found
     }
@@ -142,25 +191,27 @@ extend CodeEditor {
         self.select(f.start, f.end)
     }
 
-    // What match `f` is replaced with.
-    define _replacement(self, f: Found, repl: String) -> String {
-        if not self.search_regex { return repl }
-        return _expand(repl, self.buffer.get(f.start, f.end), f.groups)
+    // What match `f` is replaced with (`preserve`: in the match's case).
+    define _replacement(self, f: Found, repl: String, preserve: Bool = false) -> String {
+        whole := self.buffer.get(f.start, f.end)
+        out := self.search_regex ? _expand(repl, whole, f.groups) : repl
+        return preserve ? _same_case(whole, out) : out
     }
 
     ---
     Replace the selected match with `repl` (a regex search: `\\1`... are its
     groups) and select the next one; with no match selected, just select
-    the next. True if something was replaced.
+    the next. `preserve_case`: the replacement takes the match's case
+    (UPPER, lower or Capitalized). True if something was replaced.
     ---
-    define replace_next(self, repl: String) -> Bool {
+    define replace_next(self, repl: String, preserve_case: Bool = false) -> Bool {
         i := self.match_index()
         if i < 0 {
             self.find_next()
             return false
         }
         f: Found = self.matches[i]
-        text := self._replacement(f, repl)
+        text := self._replacement(f, repl, preserve_case)
         before := self.cursor.copy()
         self.buffer.seal()
         self.buffer.delete(f.start, f.end, cursor=before, group=true)
@@ -173,14 +224,14 @@ extend CodeEditor {
         return true
     }
 
-    --- Replace every match with `repl` — one undo step; returns how many. ---
-    define replace_all(self, repl: String) -> Int {
+    --- Replace every match with `repl` (`preserve_case`: as in `replace_next`) — one undo step; returns how many. ---
+    define replace_all(self, repl: String, preserve_case: Bool = false) -> Int {
         n := self.matches.length()
         if n == 0 { return 0 }
         texts := []
         for x in self.matches {
             f: Found = x
-            texts.append(self._replacement(f, repl))
+            texts.append(self._replacement(f, repl, preserve_case))
         }
         before := self.cursor.copy()
         self.buffer.seal()
