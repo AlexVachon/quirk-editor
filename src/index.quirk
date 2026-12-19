@@ -189,6 +189,10 @@ struct CodeEditor : ui.Widget {
     _action_boxes: List      // [x0, x1, y, line, label] of the links as last drawn
     extra: List              // the other cursors (Sels): Alt+click, Ctrl+D, Ctrl+Alt+Up / Down
     _word_mode: Bool         // Ctrl+D began from the word at the cursor: whole words only (as VS Code)
+    _cursor_history: List    // the cursors before each one added (Ctrl+U takes the last back): _cursor_snapshot()s
+    _box: List               // a box selection: [line, vcol] where it began, [line, vcol] where it goes (null: none)
+    _box_left: String        // the cursors as the box left them (moved since: the next box starts again)
+    _box_drag: Bool          // Shift+Alt+drag
     _line_count: Int         // lines before the last edit (marks below it move with it)
     last_dirty: Int          // the first line the last edit changed (-1: none) — for its twins (twin, follow)
     _theme: ui.Theme
@@ -220,12 +224,15 @@ struct CodeEditor : ui.Widget {
     _doc_key: String
     _doc_rows: List          // the picked one's panel (CardRows)
     _doc_box: List
+    _snap: Callable          // the buffer's `snapshot`: this editor's cursors (a twin takes it over as it gets an event)
 
     define __init(self, text: String = "", language: syntax.Language = null) -> void {
         super().__init()
         self.buffer = TextBuffer(text)
         self.buffer.take_edit()
         self.buffer.take_dirty()                           // (a new highlighter: nothing to redo — else the first edit redid every line)
+        self._snap = fn() { return self._cursor_snapshot() }
+        self.buffer.snapshot = self._snap
         self.language = language != null ? language : syntax.plain()
         self.highlighter = syntax.Highlighter(self.language)
         self.colors = syntax.dark()
@@ -359,6 +366,10 @@ struct CodeEditor : ui.Widget {
         self.highlights = []
         self.extra = []
         self._word_mode = false
+        self._cursor_history = []
+        self._box = null
+        self._box_left = ""
+        self._box_drag = false
         self._line_count = self.buffer.line_count()
         self.last_dirty = -1
         self._theme = null

@@ -61,6 +61,7 @@ struct _Edit {
     text: String
     before: Pos
     after: Pos
+    sels: List           // (a group's first edit) the cursors before it: [anchor, cursor, ...], the main one first; null: not known
 
     define __init(self, kind: String, at: Pos, text: String, before: Pos, after: Pos) -> void {
         self.kind = kind
@@ -68,6 +69,7 @@ struct _Edit {
         self.text = text
         self.before = before
         self.after = after
+        self.sels = null
     }
 }
 
@@ -88,12 +90,18 @@ struct TextBuffer {
     _next_version: Int
     _batch: Bool         // begin_batch .. end_batch: every edit in one group
     _batch_group: List
+    _batch_sels: List    // the cursors as the batch began
+    _batch_join: Bool    // its typing joins the step before (that one still open)
+    _batch_sealed: Bool  // the step ends with the batch
+    _batch_typing: Bool
     _log: List           // (non-null) every edit made is appended here too
     anchors: List        // Pos kept in place as the text changes (moved in place by every edit, undo and redo too)
     left_anchors: List   // ... those that stay before text put where they are (the start of a range)
     _edits: Int          // the edits since take_edit()
     _edit: List          // the first of them: [line, col, inserted, removed] (null: across lines)
     read_only: Bool      // edits (typing, paste, undo...) do nothing; set_text still replaces it
+    snapshot: Callable   // () -> [anchor, cursor, ...]: the editor's cursors, kept with each undo step as it starts
+    restored: List       // after undo / redo: the cursors to put back, as `snapshot` gave them (null: not known)
 
     define __init(self, text: String = "") -> void {
         self.read_only = false
@@ -102,11 +110,17 @@ struct TextBuffer {
         self._next_version = 1
         self._batch = false
         self._batch_group = null
+        self._batch_sels = null
+        self._batch_join = false
+        self._batch_sealed = false
+        self._batch_typing = false
         self._log = null
         self.anchors = []
         self.left_anchors = []
         self._edits = 0
         self._edit = null
+        self.snapshot = null
+        self.restored = null
         self.set_text(text)
     }
 
@@ -193,23 +207,36 @@ struct TextBuffer {
 
     --- End the current undo step: the next edit starts a new one. ---
     define seal(self) -> void {
-        if not self._batch { self._open = false }
+        if not self._batch {
+            self._open = false
+        } elif self._batch_group == null {
+            self._batch_join = false                       // (before the batch's first edit: it starts a step)
+        } else {
+            self._batch_sealed = true                      // (after: the step ends with the batch, unless more typing follows)
+        }
     }
 
     ---
     Until `end_batch()`, every edit joins one undo step (an edit at each of
-    several cursors is one keystroke: one step to take back).
+    several cursors is one keystroke: one step to take back). Typing
+    (`typing`: its `group=true` edits) joins the step before it and leaves
+    it open, as with one cursor.
     ---
-    define begin_batch(self) -> void {
+    define begin_batch(self, typing: Bool = false) -> void {
+        self._batch_join = typing and self._open and self._undo.length() > 0
+        self._batch_sealed = not typing
         self._open = false
         self._batch = true
+        self._batch_typing = typing
         self._batch_group = null
+        // (now: an edit at each cursor moves the editor's own while they're made)
+        self._batch_sels = self.snapshot != null ? self.snapshot() : null
     }
 
     define end_batch(self) -> void {
         self._batch = false
+        self._open = self._batch_group != null and not self._batch_sealed
         self._batch_group = null
-        self._open = false
     }
 
     --- Where `p` is after edit `ed` (text put in or taken out before it moves it). ---
@@ -255,6 +282,8 @@ struct TextBuffer {
         }
         self._redo.append(group)
         self.version = self.version - 1
+        first: _Edit = group[0]
+        self.restored = first.sels
         return cursor
     }
 
@@ -275,6 +304,7 @@ struct TextBuffer {
         self._undo.append(group)
         self._open = false
         self.version = self.version + 1
+        self.restored = self._mapped_sels(group)
         return cursor
     }
 
@@ -285,11 +315,29 @@ struct TextBuffer {
         return d
     }
 
+    // The cursors before `group` moved through its edits: where they are after it.
+    define _mapped_sels(self, group: List) -> List {
+        first: _Edit = group[0]
+        if first.sels == null { return null }
+        out := []
+        for x in first.sels {
+            p: Pos = x
+            for g in group { p = self.map_pos(p, g) }
+            out.append(p)
+        }
+        return out
+    }
+
     define _record(self, ed: _Edit, group: Bool) -> void {
         if self._log != null { self._log.append(ed) }
         if self._batch {
             self._redo = []
-            if self._batch_group == null {
+            if not group { self._batch_sealed = true } elif self._batch_typing { self._batch_sealed = false }
+            if self._batch_group == null and group and self._batch_join {
+                self._batch_group = self._undo[self._undo.length() - 1]
+                self._batch_group.append(ed)
+            } elif self._batch_group == null {
+                ed.sels = self._batch_sels
                 self._batch_group = [ed]
                 self._undo.append(self._batch_group)
                 self.version = self._next_version
@@ -305,6 +353,7 @@ struct TextBuffer {
             last.append(ed)
             return
         }
+        if self.snapshot != null { ed.sels = self.snapshot() }
         self._undo.append([ed])
         self._open = group
         self.version = self._next_version

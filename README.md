@@ -63,11 +63,17 @@ app.run()
   text you selected yourself), Ctrl+Shift+L all of them; Escape or a click
   goes back to one. Typing, Backspace / Delete, Enter, Tab, the arrows,
   Home / End (with Shift: selecting) happen at every cursor — one undo
-  step; Ctrl+C / X copy a line per cursor and Ctrl+V gives one back to each
-  when the counts match. From code: `add_cursor(pos, select_to)`,
+  step (typing a word: one, as with one cursor), and undo / redo put every
+  cursor and its selection back; Ctrl+C / X copy a line per cursor and
+  Ctrl+V gives one back to each when the counts match. Ctrl+U takes back
+  the last cursor added (a Ctrl+D too far). A box: Shift+Alt+drag, or
+  Ctrl+Shift+Alt+arrows — a cursor on each line, the same visual columns
+  (lines too short left out). From code: `add_cursor(pos, select_to)`,
   `add_cursor_vertical(by)`, `select_next_occurrence()`,
-  `select_all_occurrences()`, `selections()` (`Sel`), `cursor_count()`,
-  `clear_cursors()`.
+  `select_all_occurrences()`, `select_box(a_line, a_vcol, b_line, b_vcol)`,
+  `cursor_undo()`, `selections()` (`Sel`), `cursor_count()`,
+  `clear_cursors()`. A `TextBuffer` keeps its `snapshot()`'s cursors with
+  each undo step (`restored` after undo / redo).
 - **Marks** (diagnostics): `set_marks([editor.Mark(line, col, message,
   level="error", end_col=-1)])` draws a wavy line under the word at `col`
   (red errors, yellow warnings, blue info), the message as the tooltip;

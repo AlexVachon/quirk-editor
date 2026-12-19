@@ -96,22 +96,30 @@ extend CodeEditor {
         return true
     }
 
+    --- Take back the last step: the cursors (all of them, their selections) back where they were before it. ---
     define undo(self) -> Bool {
         p := self.buffer.undo()
         if p == null { return false }
-        self.cursor = self.buffer.clamp(p)
-        self.anchor = self.cursor.copy()
-        self._changed()
+        self._after_history(p)
         return true
     }
 
+    --- Do the step again: the cursors where it left them. ---
     define redo(self) -> Bool {
         p := self.buffer.redo()
         if p == null { return false }
-        self.cursor = self.buffer.clamp(p)
-        self.anchor = self.cursor.copy()
-        self._changed()
+        self._after_history(p)
         return true
+    }
+
+    define _after_history(self, p: Pos) -> void {
+        if not self._restore_cursors(self.buffer.restored) {
+            self.cursor = self.buffer.clamp(p)
+            self.anchor = self.cursor.copy()
+            self.extra = []
+        }
+        self.buffer.restored = null
+        self._changed()
     }
 
     define copy(self) -> void {

@@ -46,12 +46,110 @@ define test_typing_at_every_cursor() -> void {
     key(app2, "return")
     test.assert_eq(ed2.buffer.text(), "    a\n    b\n    c\n    d")
     test.assert_eq(carets(ed2), "2:5 4:5")
-    // Undo: one step for all of them.
+    // Undo: one step for all of them, every cursor back where it was; redo: where it left them.
     key(app2, "z", ctrl=true)
     test.assert_eq(ed2.buffer.text(), "    ab\n    cd")
-    test.assert_eq(ed2.cursor_count(), 1)
+    test.assert_eq(carets(ed2), "1:6 2:6")
+    key(app2, "z", ctrl=true, shift=true)
+    test.assert_eq(ed2.buffer.text(), "    a\n    b\n    c\n    d")
+    test.assert_eq(carets(ed2), "2:5 4:5")
     app.close()
     app2.close()
+}
+
+define test_undo_keeps_every_cursor() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("one two\none two\none two")
+    app := new_app(ed)
+    // Three selections of "two", typed over: undo gives the three selections back.
+    ed.select(P(0, 4), P(0, 7))
+    ed.add_cursor(P(1, 4), select_to=P(1, 7))
+    ed.add_cursor(P(2, 4), select_to=P(2, 7))
+    typed(app, "2")
+    typed(app, "!")
+    test.assert_eq(ed.buffer.text(), "one 2!\none 2!\none 2!")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.buffer.text(), "one two\none two\none two")
+    test.assert_eq(carets(ed), "1:5-1:8 2:5-2:8 3:5-3:8")
+    test.assert_eq(ed.cursor.line, 2)                              // (the main one: the last added)
+    key(app, "z", ctrl=true, shift=true)
+    test.assert_eq(carets(ed), "1:7 2:7 3:7")
+    // One cursor's edit after them: undo goes back to that one cursor, then to the three.
+    ed.clear_cursors()
+    ed.move_to(P(0, 0))
+    typed(app, "#")
+    key(app, "z", ctrl=true)
+    test.assert_eq(carets(ed), "1:1")
+    key(app, "z", ctrl=true)
+    test.assert_eq(ed.buffer.text(), "one two\none two\none two")
+    test.assert_eq(ed.cursor_count(), 3)
+    // A twin's edit: its own cursors kept, not the first editor's.
+    tw := ed.twin()
+    app2 := new_app(tw)
+    tw.move_to(P(1, 0))
+    typed(app2, "x")
+    key(app2, "z", ctrl=true)
+    test.assert_eq(carets(tw), "2:1")
+    app.close()
+    app2.close()
+}
+
+define test_cursor_undo_and_box_selection() -> void {
+    if not window.available() { return }
+    ed := editor.CodeEditor("foo foo foo\nab\n\tfoo bar\nlonger line")
+    app := new_app(ed)
+    // Ctrl+D one too far: Ctrl+U takes the last back, then the one before.
+    ed.move_to(P(0, 1))
+    key(app, "d", ctrl=true)
+    key(app, "d", ctrl=true)
+    key(app, "d", ctrl=true)
+    test.assert_eq(ed.cursor_count(), 3)
+    key(app, "u", ctrl=true)
+    test.assert_eq(carets(ed), "1:1-1:4 1:5-1:8")
+    key(app, "u", ctrl=true)
+    key(app, "u", ctrl=true)
+    test.assert_eq(carets(ed), "1:2")                              // (before the word was selected)
+    test.assert_eq(ed.cursor_undo(), false)
+    // Ctrl+Shift+Alt+Down / Right: a box from the cursor; the short line left out,
+    // the tab as its width (4: column 5 is past it).
+    ed.move_to(P(0, 5))
+    key(app, "down", shift=true, ctrl=true, alt=true)
+    key(app, "down", shift=true, ctrl=true, alt=true)
+    key(app, "right", shift=true, ctrl=true, alt=true)
+    key(app, "right", shift=true, ctrl=true, alt=true)
+    test.assert_eq(carets(ed), "1:6-1:8 3:3-3:5")
+    test.assert_eq(ed.cursor.line, 2)
+    typed(app, "X")
+    test.assert_eq(ed.buffer.text(), "foo fX foo\nab\n\tfX bar\nlonger line")
+    key(app, "z", ctrl=true)
+    test.assert_eq(carets(ed), "1:6-1:8 3:3-3:5")
+    // Ctrl+U after a box: the cursor it began from.
+    key(app, "u", ctrl=true)
+    test.assert_eq(carets(ed), "1:6")
+    // Shift+Alt+drag: a box from the cursor to the mouse, past the short line's end.
+    ed.draw(app.win, app.theme)
+    cw := ed._char_w()
+    lh := ed._line_h()
+    x0 := ed.x + ed._gutter_w() + 4
+    ed.move_to(P(1, 0))
+    d := window.Event("mouse_down")
+    d.x = x0 + 1
+    d.y = ed.y + 1 * lh + lh / 2
+    d.button = 1
+    d.clicks = 1
+    d.alt = true
+    d.shift = true
+    app.dispatch(d)
+    m := window.Event("mouse_move")
+    m.x = x0 + 6 * cw
+    m.y = ed.y + 3 * lh + lh / 2
+    m.left = true
+    app.dispatch(m)
+    u := window.Event("mouse_up")
+    u.button = 1
+    app.dispatch(u)
+    test.assert_eq(carets(ed), "2:1-2:3 3:1-3:4 4:1-4:7")
+    app.close()
 }
 
 define test_moving_and_selecting_every_cursor() -> void {

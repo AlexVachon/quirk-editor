@@ -12,6 +12,7 @@ extend CodeEditor {
     // (handle's body: CodeEditor.handle calls it)
     define _handle_event(self, e: window.Event) -> Bool {
         k0 := e.kind
+        self.buffer.snapshot = self._snap                  // (a twin's edits: its own cursors kept for undo)
         if k0 == "mouse_down" and self.on_press != null and self.contains(e.x, e.y) { self.on_press(self) }
         if self._peek != null and self._peek_event(e) { return true }
         if (k0 == "wheel" or k0 == "mouse_down" or k0 == "mouse_up") and self._comp_mouse(e) { return true }
@@ -42,7 +43,7 @@ extend CodeEditor {
             if e.text == "" { return false }
             if self.extra.length() > 0 {
                 text := e.text
-                self._each(fn(i) { self.insert(text) })
+                self._each(fn(i) { self.insert(text) }, typing=true)
             } else {
                 if not _auto_close_typed(self, e.text) { self.insert(e.text) }
                 self._comp_typed(e.text)
@@ -116,6 +117,12 @@ extend CodeEditor {
         }
         if e.kind == "mouse_down" and e.button == 1 and self.contains(e.x, e.y) {
             p := self.pos_at(e.x, e.y)
+            if e.alt and e.shift and e.clicks <= 1 {
+                // Shift+Alt+click / drag: a box from the cursor to here.
+                self._box_to(p.line, self._vcol_at(e.x, e.y))
+                self._box_drag = true
+                return true
+            }
             if e.alt and e.clicks <= 1 {
                 // Alt+click: one more cursor here (or the one here goes).
                 if not self.remove_cursor_at(p) { self.add_cursor(p) }
@@ -134,12 +141,17 @@ extend CodeEditor {
             }
             return true
         }
+        if e.kind == "mouse_move" and self._box_drag and e.left {
+            self._box_to(self.pos_at(e.x, e.y).line, self._vcol_at(e.x, e.y))
+            return true
+        }
         if e.kind == "mouse_move" and self._dragging and e.left {
             self.move_to(self.pos_at(e.x, e.y), true)
             return true
         }
         if e.kind == "mouse_up" {
             self._dragging = false
+            self._box_drag = false
             return false
         }
         if e.kind == "wheel" and self.contains(self.x + 1, self.y + 1) {
@@ -212,6 +224,14 @@ extend CodeEditor {
     define _keys(self, e: window.Event) -> Bool {
         k := e.key
         ctrl := e.ctrl or e.meta
+        if ctrl and e.shift and e.alt and (k == "up" or k == "down" or k == "left" or k == "right") {
+            self._box_key(k)
+            return true
+        }
+        if ctrl and not e.alt and not e.shift and k == "u" {
+            self.cursor_undo()
+            return true
+        }
         if ctrl and not e.alt and k == "d" and not e.shift {
             self.select_next_occurrence()
             return true
@@ -220,7 +240,7 @@ extend CodeEditor {
             self.select_all_occurrences()
             return true
         }
-        if ctrl and e.alt and (k == "up" or k == "down") {
+        if ctrl and e.alt and not e.shift and (k == "up" or k == "down") {
             self.add_cursor_vertical(k == "up" ? -1 : 1)
             return true
         }

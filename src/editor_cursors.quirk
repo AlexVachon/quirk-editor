@@ -33,6 +33,126 @@ extend CodeEditor {
         return self._sorted(out)
     }
 
+    // Every cursor for the buffer's undo steps: [anchor, cursor, ...], the main one first.
+    define _cursor_snapshot(self) -> List {
+        out := [self.anchor.copy(), self.cursor.copy()]
+        for x in self.extra {
+            sl: Sel = x
+            out.append(sl.anchor.copy())
+            out.append(sl.cursor.copy())
+        }
+        return out
+    }
+
+    // After undo / redo: the cursors the buffer gives back (`_cursor_snapshot`'s); false if none.
+    define _restore_cursors(self, sels: List) -> Bool {
+        if sels == null or sels.length() < 2 { return false }
+        self.anchor = self.buffer.clamp(sels[0])
+        self.cursor = self.buffer.clamp(sels[1])
+        rest := []
+        i := 2
+        while i + 1 < sels.length() {
+            rest.append(Sel(self.buffer.clamp(sels[i]), self.buffer.clamp(sels[i + 1])))
+            i = i + 2
+        }
+        self.extra = rest
+        self._merge()
+        return true
+    }
+
+    // Before cursors are added: how they were, for Ctrl+U (`was`: taken earlier).
+    define _push_cursors(self, was: List = null) -> void {
+        self._cursor_history.append(was != null ? was : self._cursor_snapshot())
+        if self._cursor_history.length() > 50 { self._cursor_history.remove_at(0) }
+    }
+
+    ---
+    Ctrl+U: the cursors as they were before the last one was added (Ctrl+D,
+    Alt+click, Ctrl+Alt+Up / Down, a box): one gone too far comes back.
+    False when there's nothing to take back.
+    ---
+    define cursor_undo(self) -> Bool {
+        if self._cursor_history.length() == 0 { return false }
+        sels: List = self._cursor_history.pop()
+        if not self._restore_cursors(sels) { return false }
+        self._box = null
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+        return true
+    }
+
+    // ----- box (column) selection -----
+
+    ---
+    A cursor on each line from `a_line` to `b_line`, selecting from visual
+    column `a_vcol` to `b_vcol` (tabs count as their width): Shift+Alt+drag,
+    Ctrl+Shift+Alt+arrows. Lines too short to reach the box are left out
+    (not the one it goes to). The main cursor is on `b_line`.
+    ---
+    define select_box(self, a_line: Int, a_vcol: Int, b_line: Int, b_vcol: Int) -> void {
+        n := self.buffer.line_count()
+        a_line = a_line < 0 ? 0 : (a_line >= n ? n - 1 : a_line)
+        b_line = b_line < 0 ? 0 : (b_line >= n ? n - 1 : b_line)
+        a_vcol = a_vcol < 0 ? 0 : a_vcol
+        b_vcol = b_vcol < 0 ? 0 : b_vcol
+        left := a_vcol < b_vcol ? a_vcol : b_vcol
+        step := a_line <= b_line ? 1 : -1
+        sels := []
+        line := a_line
+        while true {
+            short := self._vcol(line, self.buffer.line(line).length(), end=true) < left
+            if not short or line == b_line {
+                sels.append(Sel(Pos(line, self._col_at_vcol(line, a_vcol)), Pos(line, self._col_at_vcol(line, b_vcol))))
+            }
+            if line == b_line { break }
+            line = line + step
+        }
+        main: Sel = sels.pop()
+        self.anchor = main.anchor
+        self.cursor = main.cursor
+        self.extra = sels
+        self._goal_col = -1
+        self._box_left = String(self._cursor_snapshot())
+        self._scroll_to_cursor()
+        if self.on_cursor != null { self.on_cursor(self) }
+    }
+
+    // The box goes on to (line, vcol); one begins at the main cursor if the cursors moved since the last.
+    define _box_to(self, line: Int, vcol: Int) -> void {
+        if self._box == null or String(self._cursor_snapshot()) != self._box_left {
+            self._push_cursors()
+            self._box = [self.anchor.line, self._vcol(self.anchor.line, self.anchor.col, end=true), 0, 0]
+        }
+        self._box[2] = line
+        self._box[3] = vcol
+        self.select_box(Int(self._box[0]), Int(self._box[1]), line, vcol)
+    }
+
+    // Ctrl+Shift+Alt+arrows: the box a line / a column further.
+    define _box_key(self, k: String) -> void {
+        on := self._box != null and String(self._cursor_snapshot()) == self._box_left
+        line := on ? Int(self._box[2]) : self.cursor.line
+        vcol := on ? Int(self._box[3]) : self._vcol(self.cursor.line, self.cursor.col, end=true)
+        if k == "up" { line = line - 1 }
+        if k == "down" { line = line + 1 }
+        if k == "left" { vcol = vcol - 1 }
+        if k == "right" { vcol = vcol + 1 }
+        n := self.buffer.line_count()
+        if line < 0 or line >= n or vcol < 0 { return }
+        self._box_to(line, vcol)
+    }
+
+    // The visual column under x (past a line's end too: a box reaches beyond short lines).
+    define _vcol_at(self, px: Int, py: Int) -> Int {
+        if self._wrapping() {
+            p := self.pos_at(px, py)
+            return self._vcol(p.line, p.col, end=true)
+        }
+        x := px - self.x - self._gutter_w() - 4 + self.scroll_x
+        v := Int(Double(x) / self._char_wf() + 0.5)
+        return v < 0 ? 0 : v
+    }
+
     --- One cursor again (the main one). ---
     define clear_cursors(self) -> void {
         self.extra = []
@@ -45,6 +165,7 @@ extend CodeEditor {
     define add_cursor(self, p: Pos, select_to: Pos = null) -> void {
         a := self.buffer.clamp(p)
         b := select_to != null ? self.buffer.clamp(select_to) : a.copy()
+        self._push_cursors()
         self.extra.append(Sel(self.anchor.copy(), self.cursor.copy()))
         self.anchor = a
         self.cursor = b
@@ -122,7 +243,9 @@ extend CodeEditor {
     ---
     define select_next_occurrence(self) -> Bool {
         if not self.has_selection() {
+            was := self._cursor_snapshot()
             self._word_mode = self._select_word()
+            if self._word_mode { self._push_cursors(was) }
             return self._word_mode
         }
         if self.extra.length() == 0 and not self._word_mode_kept() { self._word_mode = false }
@@ -167,6 +290,7 @@ extend CodeEditor {
         if line < 0 or line >= self.buffer.line_count() { return false }
         goal := self._vcol(self.cursor.line, self.cursor.col, end=true)
         p := Pos(line, self._col_at_vcol(line, goal))
+        self._push_cursors()
         self.extra.append(Sel(self.anchor.copy(), self.cursor.copy()))
         self.anchor = p
         self.cursor = p.copy()
@@ -234,13 +358,13 @@ extend CodeEditor {
     last one first; the cursors after each move with what it changed. One
     undo step for all.
     ---
-    define _each(self, op: Callable) -> void {
+    define _each(self, op: Callable, typing: Bool = false) -> void {
         main := Sel(self.anchor.copy(), self.cursor.copy())
         main.goal = self._goal_col
         all := [main]
         for x in self.extra { all.append(x) }
         order := self._sorted(all)
-        self.buffer.begin_batch()
+        self.buffer.begin_batch(typing=typing)
         done := []
         i := order.length() - 1
         while i >= 0 {
