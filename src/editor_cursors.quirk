@@ -128,8 +128,8 @@ extend CodeEditor {
         self.select_box(Int(self._box[0]), Int(self._box[1]), line, vcol)
     }
 
-    // Ctrl+Shift+Alt+arrows: the box a line / a column further.
-    define _box_key(self, k: String) -> void {
+    --- Ctrl+Shift+Alt+arrows: the box a line / a column further ("up", "down", "left", "right"); one begins at the cursor. ---
+    define column_select(self, k: String) -> void {
         on := self._box != null and String(self._cursor_snapshot()) == self._box_left
         line := on ? Int(self._box[2]) : self.cursor.line
         vcol := on ? Int(self._box[3]) : self._vcol(self.cursor.line, self.cursor.col, end=true)

@@ -225,7 +225,7 @@ extend CodeEditor {
         k := e.key
         ctrl := e.ctrl or e.meta
         if ctrl and e.shift and e.alt and (k == "up" or k == "down" or k == "left" or k == "right") {
-            self._box_key(k)
+            self.column_select(k)
             return true
         }
         if ctrl and not e.alt and not e.shift and k == "u" {

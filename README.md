@@ -70,7 +70,7 @@ app.run()
   Ctrl+Shift+Alt+arrows — a cursor on each line, the same visual columns
   (lines too short left out). From code: `add_cursor(pos, select_to)`,
   `add_cursor_vertical(by)`, `select_next_occurrence()`,
-  `select_all_occurrences()`, `select_box(a_line, a_vcol, b_line, b_vcol)`,
+  `select_all_occurrences()`, `select_box(a_line, a_vcol, b_line, b_vcol)`, `column_select(direction)`,
   `cursor_undo()`, `selections()` (`Sel`), `cursor_count()`,
   `clear_cursors()`. A `TextBuffer` keeps its `snapshot()`'s cursors with
   each undo step (`restored` after undo / redo).
